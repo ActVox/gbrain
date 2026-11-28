@@ -62,21 +62,36 @@ so it does not certify paid-model recall or provenance.
 ## Option 2: `openclaw mcp add`
 
 OpenClaw keeps MCP servers under `mcp.servers` in `~/.openclaw/openclaw.json`
-(`openclaw config schema` shows the key path). Register gbrain with the CLI:
+(`openclaw config schema` shows the key path). Register gbrain with the CLI,
+then run `gbrain setup openclaw` so a new session knows to use it:
 
 ```bash
-openclaw mcp add gbrain --command "$(command -v gbrain)" --arg serve --arg --surface --arg starter --arg --advertise --arg verbs --env GBRAIN_HOME=$HOME
+openclaw mcp add gbrain --command "$(command -v gbrain)" --arg serve --arg --surface --arg full --env GBRAIN_HOME=$HOME
+gbrain setup openclaw
 ```
+
+The second line is not optional. Without it the tools are registered but
+nothing tells the agent to use them, and a new session answers from OpenClaw's
+own memory and chat history instead (in the [install eval](https://github.com/garrytan/harness-evals/blob/master/docs/benchmarks/2026-11-17-gbrain-install/results/README.md),
+11 of the 30 OpenClaw runs without gbrain's install block missed this way).
+See [Brain-first instructions](#brain-first-instructions).
 
 Use an absolute `--command` path: the launchd-started gateway's `PATH` does
 not include `~/.bun/bin`, so a bare `gbrain` fails to spawn. `--env` is
 optional: a PGLite brain needs no `DATABASE_URL`
 (`--env DATABASE_URL=postgresql://...` for Postgres), and `GBRAIN_HOME` only
-matters when the brain home isn't `~/.gbrain`. `--surface starter --advertise verbs`
-lists the seven-verb memory protocol ([MEMORY_VERBS v1](../protocol/MEMORY_VERBS_v1.md))
-plus `request_tools`, which reaches every other tool; drop the
-`--advertise verbs` values to list the starter set (`full` for the whole catalog) (check
-`openclaw mcp add --help` for your version's `--arg` spelling).
+matters when the brain home isn't `~/.gbrain`. `--surface full` lists every tool:
+OpenClaw, like Codex, calls `request_tools` and then never calls the tool it
+unlocks, so a narrower listing leaves those tools out of reach
+([harness-evals#609](https://github.com/garrytan/harness-evals/pull/609)). To keep
+the smaller list anyway, use `--arg --surface --arg starter --arg --advertise --arg verbs`
+(check `openclaw mcp add --help` for your version's `--arg` spelling). When the
+entry already exists on starter, `gbrain setup openclaw` reads `openclaw.json`
+(it never runs OpenClaw's CLI) and prints the exact `openclaw mcp set gbrain '<entry>'`
+line that replaces it with `--surface full`, keeping its command and env.
+When the entry holds anything else (env besides `GBRAIN_HOME` and `GBRAIN_SOURCE`,
+or extra arguments), it prints only the flags to change in the file instead, so no
+other value is printed or overwritten.
 
 Leave `GBRAIN_SOURCE` unset in the MCP env unless you deliberately want
 single-source retrieval: a pin scopes every tool (search, `get_brain_identity`
@@ -105,6 +120,27 @@ client registration, so the brain owner turns that on and approves the consent
 [self-service registration](ADMIN.md#self-service-dynamic-registration)). Until
 the login succeeds, OpenClaw leaves the server out of agent turns. Publish the
 endpoint with `gbrain mcp expose` ([remote MCP](../guides/remote-mcp.md)).
+
+### Or: a thin client's stdio bridge
+
+When OpenClaw should keep a stdio entry, install gbrain on the OpenClaw
+machine as a thin client of the brain host and register its `gbrain serve`,
+which relays every call to the host with that client's grant (it opens no
+local database). On the brain host, `gbrain agent register` with
+`--harness openclaw` prints these lines with your client filled in; run them
+on the OpenClaw machine:
+
+```bash
+gbrain init --mcp-only --issuer-url https://<brain-host> --mcp-url https://<brain-host>/mcp \
+  --oauth-client-id <client_id> --oauth-client-secret <client_secret>
+openclaw mcp add gbrain --command "$(command -v gbrain)" --arg serve --arg --surface --arg full
+```
+
+If gbrain's bundle plugin is installed there, it already registers gbrain:
+run only the `init` line. To keep this client apart from another gbrain on
+that machine, put `GBRAIN_HOME=<dir>` before the `init` line and add
+`--env GBRAIN_HOME=<dir>` to the `mcp add` line. What the bridge relays and
+how it reports failures: [stdio bridge](../architecture/thin-client.md#stdio-bridge).
 
 ## One bot for several people, in DMs
 
@@ -140,6 +176,11 @@ member relaxes it for every person the bot serves:
   `--private-pages granted-sources`. With it, every mapped person reads every
   `visibility: private` page in the bot's sources, which on a personal brain are
   your own private pages.
+- **No private-facts grant on the bot.** Leave its token at
+  `--private-facts none`. A DM call that names a person never uses that grant
+  (an asserted audience reads world-only facts), so it adds nothing for the
+  people the bot serves, and any call that reaches the brain without the header
+  would read every fact saved private in the bot's sources.
 - **Host hatches off.** `GBRAIN_REMOTE_PRIVATE_PAGES` and
   `search.remote_private_pages` apply to every remote caller on the host, this
   bot included. Leave both unset while the bot runs.
@@ -308,7 +349,8 @@ gbrain setup openclaw   # --dry-run previews; --workspace <dir> picks the agent
 It writes one short marked block into the workspace `AGENTS.md` (from
 `OPENCLAW_CONFIG_PATH` or `~/.openclaw/openclaw.json`: a sole agent's
 workspace, else `agents.defaults.workspace`, else `~/.openclaw/workspace`; with
-several agents, pass `--workspace`). Text outside the markers is never touched,
+several agents, pass `--workspace`; with `OPENCLAW_HOME` set, `~/.openclaw`
+means `$OPENCLAW_HOME/.openclaw`, as it does for OpenClaw). Text outside the markers is never touched,
 a re-run upgrades the block in place, `--no-instructions` opts out and is
 remembered, and `--remove` takes it out. A thin-client install puts the same
 block at the top of `GBRAIN-INSTRUCTIONS.md`.
@@ -370,6 +412,30 @@ On a managed brain, scripts commit the files they write with
 `gbrain sources refresh <id>`
 keeps it current
 ([scripts and the managed checkout](../guides/shared-checkout-git.md#scripts-and-the-managed-checkout)).
+
+## Have gbrain report back to this chat
+
+When the brain owner has turned on [reporting back](../guides/wakeshift.md)
+(`gbrain wakeshift enable` on the brain host), gbrain can wake an OpenClaw
+session when a job, a pending write or a cron run it watches finishes. OpenClaw
+needs Wakeshift's own plugin for that. Where the gateway runs (in its container,
+if it's in one):
+
+```bash
+gbrain setup openclaw --wakeshift
+```
+
+It asks for consent, then runs OpenClaw's installer for the pinned
+`@wakeshift/openclaw@1.4.31` (`openclaw plugins install npm:@wakeshift/openclaw@1.4.31 --force --accept-capabilities`,
+then `openclaw plugins enable wakeshift --accept-capabilities`) and checks that
+the plugin loads. The plugin turns on OpenClaw's hooks endpoint with its own
+token. On a gateway that listens beyond this computer, setup prints
+Wakeshift's question about that endpoint; agreeing is yours to do
+(`openclaw config set plugins.entries.wakeshift.config.allowNetworkHooks true --strict-json`),
+and gbrain never sets it. The session shows a note starting `Wakeshift: connected`
+after its first watch. `gbrain doctor` warns when the installed plugin is not
+the pinned version. Remove it with
+`openclaw wakeshift reset && openclaw plugins uninstall wakeshift --force`.
 
 ## Verify
 

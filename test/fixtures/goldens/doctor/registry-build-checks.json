@@ -255,6 +255,10 @@
       },
       {
         "category": "ops",
+        "name": "rust_engine_addon"
+      },
+      {
+        "category": "ops",
         "name": "ipc_socket_path"
       },
       {
@@ -371,6 +375,26 @@
       },
       {
         "category": "brain",
+        "name": "git_index_lag"
+      },
+      {
+        "category": "brain",
+        "name": "db_ahead_of_git"
+      },
+      {
+        "category": "brain",
+        "name": "strict_facts_outside_git"
+      },
+      {
+        "category": "ops",
+        "name": "owner_host_stale"
+      },
+      {
+        "category": "brain",
+        "name": "uncommitted_sync_deletions"
+      },
+      {
+        "category": "brain",
         "name": "access_readers_malformed"
       },
       {
@@ -407,6 +431,10 @@
       },
       {
         "category": "brain",
+        "name": "open_shared_pages"
+      },
+      {
+        "category": "brain",
         "name": "unscoped_shared_reads"
       },
       {
@@ -439,7 +467,23 @@
       },
       {
         "category": "brain",
+        "name": "access_pages_read_by_nobody"
+      },
+      {
+        "category": "brain",
+        "name": "access_shared_source_unread"
+      },
+      {
+        "category": "brain",
+        "name": "access_disabled_member_credentials"
+      },
+      {
+        "category": "brain",
         "name": "attest_read_shared_scope"
+      },
+      {
+        "category": "brain",
+        "name": "guest_source"
       },
       {
         "category": "ops",
@@ -452,6 +496,14 @@
       {
         "category": "ops",
         "name": "function_search_path"
+      },
+      {
+        "category": "ops",
+        "name": "guard_ledger_checks"
+      },
+      {
+        "category": "ops",
+        "name": "owner_only_marks_triggers"
       },
       {
         "category": "ops",
@@ -472,6 +524,10 @@
       {
         "category": "meta",
         "name": "schema_function_bodies"
+      },
+      {
+        "category": "meta",
+        "name": "schema_pack_active"
       },
       {
         "category": "ops",
@@ -699,6 +755,10 @@
       },
       {
         "category": "brain",
+        "name": "purged_page_facts"
+      },
+      {
+        "category": "brain",
         "name": "conversation_label_facts"
       },
       {
@@ -858,6 +918,10 @@
         "name": "unattended_maintenance"
       },
       {
+        "category": "brain",
+        "name": "transcript_archive_freshness"
+      },
+      {
         "category": "ops",
         "name": "embed_backfill_stalled"
       },
@@ -991,7 +1055,23 @@
       },
       {
         "category": "brain",
+        "name": "learning_note"
+      },
+      {
+        "category": "brain",
+        "name": "first_session_suggestion"
+      },
+      {
+        "category": "brain",
         "name": "memory_proposals_pending"
+      },
+      {
+        "category": "brain",
+        "name": "policy_valid"
+      },
+      {
+        "category": "brain",
+        "name": "rules_regression"
       },
       {
         "category": "brain",
@@ -1024,6 +1104,10 @@
       {
         "category": "ops",
         "name": "wakeshift"
+      },
+      {
+        "category": "ops",
+        "name": "wakeshift_openclaw"
       },
       {
         "category": "brain",
@@ -1068,6 +1152,14 @@
       {
         "category": "brain",
         "name": "trust_release_unpreviewed_fields"
+      },
+      {
+        "category": "brain",
+        "name": "write_gate_hold_ambiguous"
+      },
+      {
+        "category": "brain",
+        "name": "write_gate_holds_stranded"
       },
       {
         "category": "brain",
@@ -1131,7 +1223,19 @@
       },
       {
         "category": "brain",
+        "name": "legacy_slug_spellings"
+      },
+      {
+        "category": "brain",
         "name": "purge_parked_pages"
+      },
+      {
+        "category": "brain",
+        "name": "derived_origin_parked"
+      },
+      {
+        "category": "brain",
+        "name": "purge_mirror"
       },
       {
         "category": "brain",
@@ -1140,10 +1244,6 @@
       {
         "category": "brain",
         "name": "missing_recorded_files"
-      },
-      {
-        "category": "brain",
-        "name": "uncommitted_sync_deletions"
       },
       {
         "category": "brain",
@@ -1171,15 +1271,11 @@
       },
       {
         "category": "brain",
-        "name": "db_ahead_of_git"
+        "name": "entity_duplicates"
       },
       {
         "category": "brain",
-        "name": "git_index_lag"
-      },
-      {
-        "category": "brain",
-        "name": "strict_facts_outside_git"
+        "name": "dedupe_auto_links"
       },
       {
         "category": "brain",
@@ -1190,16 +1286,28 @@
         "name": "outside_content_fences"
       },
       {
-        "category": "ops",
-        "name": "owner_host_stale"
-      },
-      {
         "category": "brain",
         "name": "embedding_plane_disagreement"
       },
       {
         "category": "ops",
         "name": "mcp_request_log_retention"
+      },
+      {
+        "category": "brain",
+        "name": "storage_manifest"
+      },
+      {
+        "category": "brain",
+        "name": "facts_undated_lines"
+      },
+      {
+        "category": "brain",
+        "name": "secret_store"
+      },
+      {
+        "category": "ops",
+        "name": "owner_identity"
       },
       {
         "category": "brain",

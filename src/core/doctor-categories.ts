@@ -88,6 +88,10 @@ export const BRAIN_CHECK_NAMES: ReadonlySet<string> = new Set([
   'trust_sources_unclaimed',
   // #7656: index-existing trust releases confirmed before their preview showed the fence row's fields (doctor/checks/trust-release-unpreviewed.ts).
   'trust_release_unpreviewed_fields',
+  // Held writes the v333 upgrade could not tie to one page (doctor/checks/write-gate-hold-ambiguous.ts).
+  'write_gate_hold_ambiguous',
+  // Held writes no live page matches: held for a soft-deleted page, or for no page (doctor/checks/write-gate-holds-stranded.ts).
+  'write_gate_holds_stranded',
   'credential_projection_pending',
   'derived_visibility',
   'privacy_label_ignored',
@@ -102,6 +106,8 @@ export const BRAIN_CHECK_NAMES: ReadonlySet<string> = new Set([
   'access_policy_store_mismatch',
   // GST-363: a brain that serves several people keeps each people/<name>/ folder to its readers (doctor/checks/unlabeled-people-folders.ts).
   'unlabeled_people_folders',
+  // GST-2670: pages every member's key reads on a brain that serves several people (doctor/checks/open-shared-pages.ts).
+  'open_shared_pages',
   // GST-363: credentials bound to nobody on a brain that serves several people (doctor/checks/unscoped-shared-reads.ts).
   'unscoped_shared_reads',
   // GST-363: config mcp.stdio_member set on a host where OpenClaw or Hermes is installed (doctor/checks/shared-stdio-binding.ts).
@@ -116,10 +122,18 @@ export const BRAIN_CHECK_NAMES: ReadonlySet<string> = new Set([
   'access_members_read_lineage',
   // GBRA-108 design 1: labelled-only members (doctor/checks/access-labelled-only.ts).
   'access_labelled_only_members',
+  // GBRA-582 item 9: pages no enabled member reads (doctor/checks/access-pages-read-by-nobody.ts).
+  'access_pages_read_by_nobody',
+  // GBRA-585: shared sources no member key reads, live keys of disabled members (doctor/checks/access-reach.ts).
+  'access_shared_source_unread',
+  'access_disabled_member_credentials',
   // GST-1158 F3: attest credentials that read a shared-scope source as the person (doctor/checks/attest-read-access.ts).
   'attest_read_shared_scope',
+  // GBRA-504: guest sources, their writers and the owner credentials that read them (doctor/checks/guest-source.ts).
+  'guest_source',
   'extractor_facts_expired',
   'unwithdrawn_facts',
+  'purged_page_facts',
   'loop_facts_drift',
   'ontology_facts_fenced',
   'orphan_persistence_bindings',
@@ -217,6 +231,10 @@ export const BRAIN_CHECK_NAMES: ReadonlySet<string> = new Set([
   'parked_effects',
   // #6741: managed purges parked after repeated failures (doctor/checks/purge-parks.ts).
   'purge_parked_pages',
+  // GST-2689: origins kept from the purge because a page derived from them could not be labelled private (doctor/checks/purge-parks.ts).
+  'derived_origin_parked',
+  // #9469: recent purges this process's purge mirror lacks, so a restore could not replay them (doctor/checks/purge-mirror.ts).
+  'purge_mirror',
   // Wave B PR 4: fact purge sweeps of stored derivation results still pending or stalled (doctor/checks/derivation-purge-sweeps.ts).
   'derivation_purge_sweeps',
   'partial_embedding',
@@ -230,6 +248,8 @@ export const BRAIN_CHECK_NAMES: ReadonlySet<string> = new Set([
   'source_config_shape',
   'source_routing_health',
   'stale_mentions',
+  // GST-1943: storage shelf cards that fail the card schema, interim records not adopted, a hosted shelf directory gone.
+  'storage_manifest',
   'stub_guard_24h',
   // Fact supersession threshold calibrated for the active embedding model (facts/supersession-threshold.ts).
   'supersession_calibration',
@@ -260,8 +280,20 @@ export const BRAIN_CHECK_NAMES: ReadonlySet<string> = new Set([
   'unlinked_facts',
   // GST-1158: QM's proposed writes awaiting the owner (doctor/checks/memory-proposals.ts).
   'memory_proposals_pending',
+  // L1: the owner and company agent policies' state (doctor/checks/policy-valid.ts).
+  'policy_valid',
+  // C2: confirmed standing rules whose keyless checks fail (doctor/checks/rules-regression.ts).
+  'rules_regression',
   // #7160: title-prefixed person pages that likely duplicate an unprefixed page (preview only).
   'person_title_duplicates',
+  // plan autoplan-20261117192252 PR 1: likely duplicate person and company pages (read-only, gbrain dedupe --preview).
+  'entity_duplicates',
+  // GST-3609 PR C: the person links gbrain dedupe auto --apply made in the last 24 hours (informational, always ok).
+  'dedupe_auto_links',
+  // Nightly learning: the newest learning_derive run and the kept/undone share of the note (doctor/checks/learning-note.ts).
+  'learning_note',
+  // Onboarding PR 2: whether the first-session suggestion is armed and why not (doctor/checks/first-session-suggestion.ts).
+  'first_session_suggestion',
   // Git-canonical G1: the database compared with the commit at HEAD per source, informational (doctor/checks/db-ahead-of-git.ts).
   'db_ahead_of_git',
   // Git-canonical G3: how far each strict source's index trails HEAD (doctor/checks/git-index-lag.ts).
@@ -277,6 +309,12 @@ export const BRAIN_CHECK_NAMES: ReadonlySet<string> = new Set([
   'timeline_history',
   // #6147: imported conversation pages that may still carry a typed credential (cached audit).
   'transcript_secret_exposure',
+  // GST-2988 PR 3: the secret store's entries, backups, keys, spool and held-back commits (doctor/checks/secret-store.ts).
+  'secret_store',
+  // GST-2768: the conversation archive keeping up with the harness sessions (doctor/checks/transcript-archive.ts).
+  'transcript_archive_freshness',
+  // GST-2731: facts pages with undated fact lines (doctor/checks/facts-pages.ts).
+  'facts_undated_lines',
   // #5254 — pages written database-only to a source with no canonical owner.
   'unbound_source',
   'undeclared_db_only_pages',
@@ -288,6 +326,8 @@ export const BRAIN_CHECK_NAMES: ReadonlySet<string> = new Set([
   'slug_path_mismatch',
   // #6729: inexact renames whose identity sync did not keep, until the pair gets a disposition (doctor/checks/rename-identity-downgrades.ts).
   'rename_identity_downgrades',
+  // Pages stored under an older spelling of their name, until `gbrain repair slug-spelling` moves them (doctor/checks/legacy-slug-spellings.ts).
+  'legacy_slug_spellings',
   // #6609: live pages of a classic checkout whose recorded file a full sync would not find (doctor/checks/missing-recorded-files.ts).
   'missing_recorded_files',
   // #7130: soft-deleted pages a managed sync removed although Git never held their file (doctor/checks/uncommitted-sync-deletions.ts).
@@ -439,6 +479,8 @@ export const OPS_CHECK_NAMES: ReadonlySet<string> = new Set([
   'pglite_data_dir',
   // #6573: a local IPC socket path over the platform's AF_UNIX budget (doctor/checks/local-ipc.ts).
   'ipc_socket_path',
+  // Rust engine shadow mode's addon loads (doctor/checks/rust-engine-addon.ts); not_applicable unless shadow mode is on.
+  'rust_engine_addon',
   // db-availability loop: engine-fit + repair-recurrence signals.
   'pglite_scale',
   'db_repair_recurrence',
@@ -455,6 +497,8 @@ export const OPS_CHECK_NAMES: ReadonlySet<string> = new Set([
   'queue_health',
   // Wakeshift PR 1: report-back key, enabled state and dead/id_reused watches (doctor/checks/wakeshift.ts).
   'wakeshift',
+  // Wakeshift PR 2: installed @wakeshift/openclaw vs the pinned version (doctor/checks/wakeshift-openclaw.ts).
+  'wakeshift_openclaw',
   // #4578: brain-wide maintenance jobs dying at their deadline.
   'global_maintenance_timeouts',
   // GBRA-130 C-6: no completed brain-wide pass while jobs fail or a phase keeps blocking it.
@@ -465,6 +509,8 @@ export const OPS_CHECK_NAMES: ReadonlySet<string> = new Set([
   // #7117: the content-drift sweep's latest batch failed.
   'content_drift_sweep',
   'connector_account_mismatch',
+  // GST-3216: owner identifiers and the owner page (doctor/checks/owner-identity.ts).
+  'owner_identity',
   // #5157: queued jobs from before the v0.50 authority cutover block every worker.
   'legacy_job_authority',
   // F3: legacy tokens on the JSONB-only grant shape (info) and grant drift (warn).
@@ -482,6 +528,10 @@ export const OPS_CHECK_NAMES: ReadonlySet<string> = new Set([
   'postgres_tls',
   // #7632: every gbrain function that pins a search_path ends it with pg_temp.
   'function_search_path',
+  // GST-2885: every purge and withdrawal guard carries its row_security_active ledger check (#7632/#7659).
+  'guard_ledger_checks',
+  // GST-3032: the owner-only delete triggers that mark rows derived from a removed owner-only origin (v322).
+  'owner_only_marks_triggers',
   // A Postgres brain whose server_encoding is not UTF8 (doctor/checks/database-encoding.ts).
   'database_encoding',
   'rls_event_trigger',

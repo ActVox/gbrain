@@ -19,7 +19,8 @@ Five kinds of caller read a brain:
   sub-agents included, with `gbrain auth rescope --token <name> --member <owner>`. A Claude Code or Codex install
   only the owner uses: `gbrain setup <claude-code|codex> --stdio-member <owner>`, which binds that harness's stdio
   entry on that machine and nothing else (PGLite or Postgres); for a harness several people talk to, one key per
-  person over `gbrain serve --http` (`gbrain auth create <name> --member <id>`). On a single-user brain this is how the owner's own
+  person over `gbrain serve --http` (`gbrain auth create <name> --member <id>`, which mints read and write only; add
+  `--scopes read,write,admin` for a key that also runs admin tools). On a single-user brain this is how the owner's own
   agent reads the whole brain.
 - **Other members**: credentials bound to any other enabled member.
 - **Public or unbound callers**: credentials bound to no member, and audiences that include a guest.
@@ -38,18 +39,30 @@ Five kinds of caller read a brain:
 | folder rule (`gbrain access rule`) | reads | only when listed | only when listed | hidden | only when every entry is listed |
 | derived from a `readable_by` page | reads | hidden | hidden | hidden | hidden |
 | fact `visibility: private` | reads | reads | hidden | hidden | hidden |
+| page or fact in an owner-only source (`imessage`, `owner_only: true`), or derived from one | reads | reads | hidden | hidden | hidden, under every relaxation |
+
+The key must be written exactly `readable_by` (lowercase, with an underscore). A page that spells it another way (`Readable_By`, `readable-by`, `readableBy`) would be read as having no restriction, so `put_page`, `edit_page` and `capture` refuse it with [`readers_noncanonical`](write-refusals.md#readers_noncanonical), and sync and import hold the file.
 
 "Hidden" means the same `not_found` a missing page gets, on every read path (get_page, search, query, recall, lists,
-links, timelines, versions). The owner reads through `get_page`, `search`, `query`, `recall` and the other page
+links, timelines, versions). Designations govern readers, not processing: restricted pages are embedded
+with the brain's configured embedding provider like any other page. See
+[where text goes](memory-boundaries.md#where-text-goes). The owner reads through `get_page`, `search`, `query`, `recall` and the other page
 reads in every source its grant reads; the owner's source grant still bounds which sources those are. It also gets
 private facts from `recall`, the `query` facts arm, `think` trajectories, hot memory, `delta` and `context_pack` hot
-facts, except a fact taken from a page it cannot read. Facts on `entity` and `context_pack` cards stay world-only for
-every remote caller, the owner included.
+facts, the facts on `entity` and `context_pack` cards, the entity and saved facts `search` and `query` attach,
+`extraction_pending`'s unattributed list and `forget`'s `similar_active`, except a fact taken from a page it cannot
+read. For every other remote caller those card facts stay world-only, except that the private-facts grant below adds
+private facts to `entity` cards.
 
-Two grants relax privacy for callers that are not the owner, and both are operator decisions:
+Two grants relax page privacy for callers that are not the owner, and both are operator decisions:
 `gbrain auth rescope --private-pages granted-sources` (private pages in the sources that grant names) and the
 escape hatches `GBRAIN_REMOTE_PRIVATE_PAGES=1` / `gbrain config set search.remote_private_pages visible` (every
 remote caller). Neither relaxes `readable_by` or folder rules, and neither reaches a shared-room audience.
+Fact privacy has its own operator grant, `gbrain auth rescope --private-facts granted-sources`: that credential reads
+facts saved `private` in the sources its grant names, never one held on, provenanced from or about a private,
+`readable_by`, folder-ruled, quarantined or member page, nor one with no page to check, nor a held row (a private
+restatement waiting on a visibility proposal) unless it also reads every copy the proposals name, and never under an asserted
+audience or an attested call ([MCP administration](../mcp/ADMIN.md)).
 
 `gbrain access check --token <name>` reports whether a credential reads as the owner, and
 `gbrain <operation> --as <member>` previews a member's view, the owner's included. Every remote response names the
@@ -77,8 +90,9 @@ Connectors set it for content that is private at its source: private Slack chann
 calendar events, private meetings, and sources added with `--visibility private`.
 
 Who sets it: any writer of the page, local or remote. Who clears it: the owner or the brain operator, on purpose,
-on the brain host (an edit through `put_page`, a git edit, or `gbrain repair private-labels`). A remote writer
-cannot rewrite a page its write policy hides, so an agent cannot clear a label it cannot see. Clearing widens what
+on the brain host (an edit through `put_page`, a git edit, or `gbrain repair private-labels`), or the owner's own
+remote credential with write scope (see "The owner" below). Any other remote writer cannot rewrite a page its write
+policy hides, so an agent cannot clear a label it cannot see. Clearing widens what
 other members and public callers read; do it only on the owner's ask.
 
 ### Privacy aliases: `access` and `confidentiality`
@@ -113,7 +127,8 @@ add `visibility: private` to its frontmatter.
 These rules follow the origin, so nobody writes them by hand:
 - an extracted atom, a pinned-question page and a synthesized concept with no `visibility` read as private (their
   origin may be a private transcript);
-- an atom whose origin page is private, a concept with a private input, a chronicle event from a private meeting,
+- an atom whose origin page is private (also after a rename moved that page), a concept with a private input or an
+  input atom whose origin is private, a chronicle event from a private meeting,
   and any page whose `derived_from` names a private page are private whatever their own field says;
 - anything derived from a page that names `readable_by` or sits under a folder or page rule is hidden from every
   remote caller, except a credential bound to the owner: the owner reads a derived page or a fact when it reads every
@@ -123,6 +138,16 @@ These rules follow the origin, so nobody writes them by hand:
   rule (all below).
 
 `gbrain repair visibility` stamps the explicit value on derived pages (tighten-only). The owner reads them all.
+
+When you delete a page that keeps others private, gbrain gives each page whose only privacy came from it its own
+`visibility: private` label, so it stays hidden once the deleted page's row is gone (a page that names readers keeps its
+`readable_by` and gets the label too, so its listed readers don't gain it). The label stays after that: if you restore the deleted page and later make it world, the pages derived from it
+stay private until the owner relabels them.
+
+A file removed with `git rm` outside gbrain is covered only from the next cycle: the next sync soft-deletes its page and
+the cycle's purge labels the derived pages before it removes any row. If a label cannot be written, or a page derived from it is
+itself soft-deleted (a restore would bring it back unlabelled), the purge keeps the deleted page until that is resolved and
+`gbrain doctor` names it as `derived_origin_parked`, with the page that blocks it.
 
 ### `pinned_question`
 
@@ -135,7 +160,9 @@ add --prefix <folder>/ --readers <list>` does the same for a folder, and `--slug
 at the source root, or one whose file left git, which a `visibility` edit cannot reach; upgrade every host that shares
 the brain first, because an older one stops syncing a git-backed source that holds a page rule). This is the boundary between people in a
 shared brain, and it binds the owner too: the owner reads such a page only when listed, unless the brain operator
-turns on the owner opt-in (below). No grant or hatch relaxes it. Use it for a page that belongs to specific people in a shared brain; a single-user brain needs
+turns on the owner opt-in (below). So when an owner is set, `gbrain access rule add` and `repair visibility --readers`
+refuse a reader list that leaves the owner out (`readers_omit_owner`; a group that holds the owner does not count), and
+`--allow-without-owner` accepts it when that is what you want. No grant or hatch relaxes it. Use it for a page that belongs to specific people in a shared brain; a single-user brain needs
 none. The page's writers set it; on an existing page the brain host sets or removes it with
 `gbrain repair visibility --slug <page> --readers <list>` (or `--slugs-file`), which keeps the page's trust tier and
 changes only that line ([how](repair.md)). Widening a folder rule waits for `gbrain access apply`. On a git-canonical
@@ -163,8 +190,10 @@ for rules in the database (a repo-less brain) and in `access.yml`.
 
 Each fact row has its own visibility. `remember` defaults to `world`, except into a private page or under an
 explicit private `facts.default_visibility`. A remote credential bound to a member saves `private` on its own member
-page (`memory/members/<member>`) unless the call passes `share: true`, and its `visibility: "world"` is refused; it
-withdraws only facts on that page, and the brain host withdraws the rest (`gbrain forget <id>`). The owner's own
+page (`memory/members/<member>`) unless the call passes `share: true`, and its `visibility: "world"` is refused; a
+`share: true` fact about another enabled member is held `private` until the brain owner confirms its proposal
+(`gbrain trust review`, `gbrain trust confirm tp<N>`). It withdraws facts on that page and shared facts about
+itself, and the brain host withdraws the rest (`gbrain forget <id>`). The owner's own
 credential (or a stdio server started with `--stdio-member <owner>`), speaking for itself (no audience, not a
 subagent job, no slug fence), saves like a credential bound to no member: shared on the subject's page, or `private` on its member page when it passes `visibility: "private"` or the
 page or `facts.default_visibility` keeps facts private (the reply names the `page` and `visibility`; an explicit
@@ -174,7 +203,10 @@ host saved with `visibility: "private"`, or one on a page whose `readable_by` na
 on a page whose readers leave the owner out (even with `reads-restricted on`) or on another member's page stays with the brain host, and one the owner confirmed or curated files a `forget_requires_owner`
 proposal instead, as for a shared fact. The trade-off: an owner agent that follows a planted instruction can share a fact
 without passing any flag, so pass `visibility: "private"` for a fact that must stay with the owner. Extracted facts follow `facts.default_visibility` (private when unset)
-and are never wider than their page. Remote fact reads return private facts to the owner only.
+and are never wider than their page. Remote fact reads return private facts to the owner, and to a credential holding the private-facts grant
+above (only in the sources that grant names). Facts saved `private`
+before `facts.default_visibility` became `world` stay private until the operator opens them from the brain host with
+`gbrain repair open-facts` (preview first, with an undo; see [repair](repair.md#open-facts-saved-private-before-the-world-default)).
 
 ### The owner (`gbrain access owner`)
 
@@ -183,6 +215,23 @@ and are never wider than their page. Remote fact reads return private facts to t
 database, so a repo-less brain works the same. The owner relaxation applies to a credential bound to that member
 when it speaks for itself (no audience, or an audience of the owner alone); never to a shared-room audience or an
 attested call. `gbrain access owner clear` turns it off.
+
+When `gbrain access owner set`, `gbrain access member add` or `member enable` (a second enabled member), or
+`gbrain config set brain.audience shared` leaves the brain shared, the command also keeps the conversation archive
+pages written while it was personal to the owner before it returns, and says so on stderr. Three cases wait instead
+(the audience turning shared from client usage, a shared brain with no owner, and rules kept in git); see
+[when a personal brain becomes shared](conversation-archive.md#when-a-personal-brain-becomes-shared).
+
+**The owner's writes.** The owner's own credential with write scope, speaking for itself (no audience, not an
+attested call, not a subagent job, no slug fence, checked again when the write is published), may change a private page
+it reads with `put_page`, `edit_page` or `append_page`, or with `put_pages` and staged uploads (`begin_page_upload`
+and `commit_page_upload`), which write the same pages, and relabel it (for example `visibility: world`). A `put_page`
+that leaves out `visibility` or `readable_by` keeps the stored ones, and an empty `visibility` counts as left out. A
+page private only by a privacy alias, a pinned question, a derived type or a private origin is stored as
+`visibility: private` by any of these writes that states no visibility, and a pinned question keeps its
+`pinned_question`. The revision and the journaled request (`ownerWrite`) name the owner's credential. Readers lists and
+folder rules that leave the owner out still refuse it, a soft-deleted private page stays refused, and every other caller
+is refused as before; to keep an owner agent from changing private pages, give it a credential without write scope (`gbrain auth create <name> --member <owner> --scopes read`; without `--scopes` a `--member` token gets read and write, and `--scopes read,write,admin` adds admin).
 
 **The owner opt-in.** `gbrain access owner reads-restricted on` (config `access.owner_reads_restricted`, off by
 default and unchanged on upgrade) lets the owner's credentials read the pages that `readable_by` lists, folder rules
@@ -199,6 +248,33 @@ One owner credential both reads every private page and writes new `default` page
 owner agent can copy private content into a shared page. A prompt planted in a page that agent reads can ask it to.
 Bind only agents you trust with the whole brain as the owner; give every other agent its own member, whose new pages
 stay kept to it.
+
+### Owner-only sources (`owner_only`)
+
+An `imessage` source, and any source whose `sources.config` has `owner_only: true` (an `apple-contacts` source is
+registered with it), is read only by the local CLI and by the owner's own credentials speaking for themselves. Every other remote caller gets `not_found` for its pages
+(private or not), for its facts and timeline rows, and for pages, facts, takes and timeline rows derived from them:
+a synthesized concept with an input page there, and any page, fact, take or timeline row whose recorded derivation
+inputs reach a row there, wherever its page is. A meeting in an owner-only source adds timeline rows only to pages in
+its own source, even with `link_resolution.cross_source` on, and a read that cannot learn the brain's schema version
+treats every row as owner-only once the brain has held owner-only data. None of the
+relaxations above widens it: `--private-pages granted-sources`, `--private-facts granted-sources`,
+`search.remote_private_pages`, `access.members_read_lineage`, `access.owner_reads_restricted` and
+`visibility.honor_aliases` leave it in place, and so do shared-room audiences, guests and attested calls. A remote
+write into an owner-only source from any credential but the owner's is refused the same way. The rule is worked out
+at read time from the source and works the same on a repo-less brain. Only a delete stores anything: when an owner-only
+source or one of its rows goes, a trigger records the rows derived from it in `owner_only_marks`, so they stay
+owner-only ([owner-only delete triggers](../ENGINES.md#owner-only-delete-triggers)).
+
+### Keys that read every shared source (`--read-shared on`)
+
+A member's key with a write source of its own reads only the sources its grant lists, unless the read-shared switch is
+on (`gbrain auth rescope --token <name> --read-shared on`, `--client <id>` for an OAuth client). Then it also reads
+`default` and every federated source, now and later, never a guest source or (unless it is the owner's key) another member's own source, and it
+still writes only to its write source. The switch widens which sources the key reaches, not what it reads inside them:
+`visibility: private` pages and private facts stay closed in every source it reaches only through the switch
+(`--private-pages granted-sources` and `--private-facts granted-sources` open only sources the grant lists by id), and
+`readable_by` and folder rules apply as before. `gbrain access check --token <name>` lists what the key reads now.
 
 ### Audience members (`gbrain access member kind`)
 
@@ -252,6 +328,68 @@ owner's row: setting it there, or naming a labelled-only member the owner, is re
 refused (`permission_denied`). `gbrain access member list` and `gbrain access check` show it, `who-can-read` notes
 which labelled-only members a page leaves out, and doctor's `access_labelled_only_members` lists them. An older gbrain
 binary sharing the same database ignores the grant, so upgrade every binary that serves the brain before turning it on.
+
+### When someone leaves (`gbrain access member handover`)
+
+A disabled or removed member's pages stay labelled with its id, so a page whose `readable_by` names only that member
+is read by no member remotely. `gbrain access member handover <id>` previews giving those pages, and folder rules naming
+only that member, to the owner; pages others read stay as they are, and nothing opens to every reader unless asked
+(`--set kept=everyone`). Apply with `--yes --expect <plan_hash>`; `--undo <handover id>` restores the recorded readers
+once the member is enabled again. Doctor's `access_pages_read_by_nobody` lists pages no enabled member reads. See
+[When someone leaves](member-handover.md).
+
+### Pages every member's key can read
+
+On a brain that serves several people, a key bound to a member reads a page with no label like any other key: the
+binding says who is asking, and only labels decide what that person reads. So a chat export or mail import loaded
+before anyone named its readers is open to every member's key, and so are the facts drawn from it. gbrain counts those
+pages, read-only, wherever you set up or check such a brain: the `gbrain access serves several` preview and receipt
+(also shown by `gbrain setup <harness> --serves several`), `gbrain access serves`, doctor's `open_shared_pages` and
+`gbrain post-upgrade`. Each shows how many members' keys read them ("the keys of 2 of 3 members"; the owner and
+labelled-only members are never counted), the top folders, and the commands that close them, with the owner already in
+every reader list:
+
+- DMs, chat and mail: keep members to labelled pages (`gbrain access serves several --members <ids> --labelled-only`
+  or `gbrain access member labelled-only <id> on`), then name each page set's readers with
+  `gbrain repair visibility --source <id> --slugs-file <file> --readers <owner>,<list>` (preview, then
+  `--apply --expect <hash>`). A folder rule can't do this, because one chats/ folder holds DMs between different pairs.
+- A folder its readers share: `gbrain access rule add --prefix meetings/ --readers <owner>,<list> --source <id>`.
+- New pages: `readable_by: [<owner>, <list>]` in their frontmatter.
+
+The count never depends on who runs it, changes nothing, and never changes an exit code. Doctor warns while DM, chat,
+conversation or mail pages are open and reports other open folders as information, since a team may share them on
+purpose. A count that fails prints "count unknown" with `gbrain doctor --only open_shared_pages --json` to retry, and
+setup carries on. A one-person brain, or one with `access.serves` set to `one`, runs no count, and
+`gbrain access serves --no-open-pages` skips it. `--labelled-only` is
+opt-in and never applies to the owner: with the owner in the roster the run is BLOCKED before anything is written.
+
+### What no one can reach any more
+
+Doctor also warns, read-only, about the opposite problem: a shared source no enabled member's key reads
+(`access_shared_source_unread`), pages no enabled member reads, such as a leaver's pages
+(`access_pages_read_by_nobody`, see [member handover](member-handover.md)), and live keys of disabled or removed members
+(`access_disabled_member_credentials`). Each names a count, a few examples and a read-only command to look closer; the
+fixes are in [troubleshooting](troubleshooting.md#access-reach).
+
+### Who read what (`gbrain access log`, `gbrain access who-read`)
+
+Reads a member or an audience makes are logged: a read through a credential or stdio server bound to a member that
+is not the owner, a read that asserts an audience (`on_behalf_of`), and every enforced member CLI read. A row holds the
+time, the member or audience, the operation, the transport (`http`, `stdio` or `cli`), the result code (`ok` or the
+refusal's code) and the ids of the pages the read returned (search, query, recall, `get_page` and `fetch` return
+pages, `get_page` with `as_of` included; other reads, `get_page` with `known_as_of` among them, log no ids). It never holds page text, query terms or any other argument. A call refused before it
+reaches the operation and a read made at an attested scope write no row. Search and recall ids are noted before the
+response is trimmed to fit, so a row can list a page the caller did not end up receiving.
+
+```bash
+gbrain access log --member alice-example --since 7d      # her reads, and the audiences that named her
+gbrain access who-read notes/renewal-notes --since 30d   # who read this page, how often and when
+```
+
+Owner reads and unbound reads are not logged, so a brain with no members writes nothing and the owner's reads cost
+nothing extra. The rows are written after the response, in batches; a failed write drops its rows with one warning and
+never fails the read, and a hard kill loses what was still buffered. The log keeps a year and at most a million rows,
+oldest first. It lives in the database (`access_read_log`), so it works the same on a repo-less brain.
 
 ## Related
 

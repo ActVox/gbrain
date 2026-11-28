@@ -21,7 +21,8 @@
  * sets it (`gbrain access member kind`, `member add --kind`); a remote caller is refused.
  */
 import type { BrainEngine } from '../engine.ts';
-import type { SqlQuery } from '../sql-query.ts';
+import { sqlQueryForEngine, type SqlQuery } from '../sql-query.ts';
+import { forgetWakePrincipal } from '../wakeshift/forget.ts';
 import { opError, type OperationError } from '../ops/contract.ts';
 import { hostOnlyError } from '../ops/op-fix.ts';
 import type { Action } from '../agent-output.ts';
@@ -205,7 +206,8 @@ export async function legacyTokenByName(engine: BrainEngine, name: string): Prom
 
 export interface AddMemberResult { member: MemberRecord; groups_created: string[]; bound: CredentialRef | null }
 
-export async function addMember(engine: BrainEngine, rawId: unknown, opts: { name?: string; email?: unknown; groups?: readonly string[]; bindToken?: string; kind?: unknown; remote?: boolean } = {}): Promise<AddMemberResult> {
+/** beforeWrite runs once every input check has passed and before anything is written; a throw from it changes nothing. */
+export async function addMember(engine: BrainEngine, rawId: unknown, opts: { name?: string; email?: unknown; groups?: readonly string[]; bindToken?: string; kind?: unknown; remote?: boolean; beforeWrite?: () => Promise<void> } = {}): Promise<AddMemberResult> {
   const id = assertAccessId(rawId);
   const kind = opts.kind === undefined ? 'person' : assertMemberKind(opts.kind);
   if (kind !== 'person') assertLocalKindChange(opts, id, kind);
@@ -223,6 +225,7 @@ export async function addMember(engine: BrainEngine, rawId: unknown, opts: { nam
   }
   if (email !== null) await assertEmailFree(engine, email, id);
   const bindTarget = opts.bindToken ? await legacyTokenByName(engine, opts.bindToken) : null;
+  await opts.beforeWrite?.();
   let created: string[] = [];
   await engine.transaction(async tx => {
     await tx.executeRaw('INSERT INTO access_members (id, display_name, email, kind) VALUES ($1, $2, $3, $4)', [id, opts.name ?? null, email, kind]);
@@ -325,11 +328,15 @@ export async function previewRemoveMember(engine: BrainEngine, rawId: unknown): 
 
 export async function removeMember(engine: BrainEngine, rawId: unknown): Promise<MemberRemovalPreview> {
   const preview = await previewRemoveMember(engine, rawId);
-  if (preview.member.status === 'removed') return preview;
+  if (preview.member.status === 'removed') {
+    await forgetWakePrincipal(sqlQueryForEngine(engine), { member: preview.member.id });
+    return preview;
+  }
   await engine.transaction(async tx => {
     await tx.executeRaw('UPDATE access_members SET tombstoned_at = now(), disabled_at = COALESCE(disabled_at, now()), email = NULL, updated_at = now() WHERE id = $1', [preview.member.id]);
     await tx.executeRaw('DELETE FROM access_group_members WHERE member_id = $1', [preview.member.id]);
   });
+  await forgetWakePrincipal(sqlQueryForEngine(engine), { member: preview.member.id });
   return { ...preview, member: (await getMember(engine, preview.member.id))! };
 }
 

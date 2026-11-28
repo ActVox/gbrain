@@ -20,6 +20,7 @@ import type { RegistryCode } from '../error-registry.ts';
 import type { WriteAuthority } from '../persistence/model.ts';
 import type { TrustTier } from '../trust/tier.ts';
 import type { StdioSurfaceState } from '../../mcp/surface.ts';
+import type { GuestChannels } from '../guests/admission.ts';
 
 /** Agent contract v1: the wire renderer for `fix`/`notices` in toJSON(), registered by agent-output.ts on load. */
 interface OperationErrorWireRenderer { fix(a: Action): unknown; notice(n: Notice): unknown }
@@ -452,6 +453,26 @@ export interface AuthInfo {
    * private-readable set of each non-mutating call. Undefined = `none`.
    */
   privatePages?: { mode: 'granted_sources'; sources: string[] };
+  /**
+   * GST-2898: the credential's read-shared switch is on, so `allowedSources` already holds its stored list plus every
+   * shared source (grants/read-shared.ts). `readSharedUnresolved`: the shared set could not be read, so it reads its
+   * stored list only and read results carry the `read_shared_unresolved` degraded notice.
+   */
+  readShared?: boolean;
+  readSharedUnresolved?: boolean;
+  /**
+   * GST-3163: sources a token's grant names that are archived now. They are left out of `sourceId`/`allowedSources`,
+   * so no unqualified read reaches them; an explicit `source_id` naming one passes the grant check and then answers
+   * unknown_source from the liveness check (`assertExplicitSourceLive`), as it did before archiving narrowed the grant.
+   */
+  archivedSources?: string[];
+  /**
+   * GBRA-575: the grant's `private_facts: granted_sources` axis, set at token
+   * verification from the live row, with the same explicitly named sources.
+   * MCP dispatch makes them the private-fact sources of each non-mutating call
+   * (CallerAccess.privateFactSources). Undefined = `none`.
+   */
+  privateFacts?: { mode: 'granted_sources'; sources: string[] };
   /** Current transport ceiling applied to this authenticated request. */
   effectiveSurface?: 'verbs' | 'starter' | 'full';
   /**
@@ -557,6 +578,8 @@ export interface OperationContext {
    * treated as 'full'.
    */
   surfaceCeiling?: 'verbs' | 'starter' | 'full';
+  /** #9669: the tool surface MCP dispatch served this call on; a remote agent job records it. Unset for the local CLI. */
+  surface?: 'verbs' | 'starter' | 'full';
   /**
    * GBRA-218 local `--as <member>`: the member identity a trusted local read previews. Set only by the
    * CLI with `applyRemoteReadPolicy`; `remote` stays false, so upload confinement and write trust are unchanged.
@@ -573,11 +596,23 @@ export interface OperationContext {
    */
   stdioMember?: string;
   /**
+   * GBRA-504: the guest attribution channels a remote call carried (the X-Gbrain-Guest header, request-level
+   * _meta.guest), set by dispatch from the transport; never from tool arguments. Read only for a write to a guest
+   * source (guests/admission.ts), and stored nowhere for any other write.
+   */
+  guestChannels?: GuestChannels;
+  /**
    * Set by transports that can widen a session's listed tools (stdio): when
    * `request_tools` returns schemas, the named tools join this session's
    * tools/list and the client is notified (tools/list_changed).
    */
   revealTools?: (names: string[]) => void;
+  /**
+   * Set by the stateless HTTP transport: sends tools/list_changed on this
+   * request's own response stream (the server has no standalone stream to
+   * push on). `request_tools` calls it after it persists a surface change.
+   */
+  notifyToolListChanged?: () => Promise<void>;
   /**
    * Subagent runtime context (v0.16+). Set by the subagent tool dispatcher when
    * dispatching an op as a tool call from an LLM loop. Used to enforce per-op
@@ -670,7 +705,9 @@ export interface OperationContext {
    * callable. Unset on local and in-process callers. Shape only, never
    * authority: dispatch enforces callability itself.
    */
-  isCallable?: (opName: string) => boolean;
+  isCallable?: (opName: string, args?: Record<string, unknown>) => boolean;
+  /** MCP dispatch only: this connection's hidden-tool route inputs and its tool-list test, so `capabilities` reports callable and listed separately. */
+  toolAccess?: { connection: () => import('../../mcp/hidden-tool-hint.ts').ToolConnection; isListed?: (op: OperationMeta) => Promise<boolean>; servedToClient?: (name: string) => boolean };
   /**
    * Resolved global CLI options (--quiet / --progress-json / --progress-interval).
    * CLI callers populate this from `getCliOptions()`. MCP / library callers
@@ -774,6 +811,11 @@ export interface OperationContext {
    * command. Ignored unless `remote === false`; a grant always wins.
    */
   localSourceImplicit?: boolean;
+  /**
+   * pages-02 — true when the trusted local CLI's source came from the cwd checkout tier (local_path), which names a
+   * source as a flag does: an unsourced put there is not a silent fork. Set only with `localSourceImplicit`.
+   */
+  localSourceFromCheckout?: boolean;
   /**
    * #5081 — explicit-read admission for a stdio connection bound by an
    * explicit tier (`GBRAIN_SOURCE` or a `.gbrain-source` pin). Set ONLY by

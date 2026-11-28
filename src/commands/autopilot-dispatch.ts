@@ -9,6 +9,8 @@ import { assertNever, type BrainHealth } from '../core/types.ts';
 import { syncIntervalMinutes } from '../core/meetings/source-config.ts';
 import { MEETINGS_DEFAULT_SYNC_INTERVAL_MIN } from '../core/meetings/types.ts';
 import { SLACK_DEFAULT_SYNC_INTERVAL_MIN } from '../core/slack/types.ts';
+import { IMESSAGE_DEFAULT_SYNC_INTERVAL_MIN } from '../core/imessage/types.ts';
+import { APPLE_CONTACTS_DEFAULT_SYNC_INTERVAL_MIN } from '../core/apple-contacts/types.ts';
 import type { MinionQueue } from '../core/minions/queue.ts';
 import { loadAllSources, parseSourceConfig, sourceConfigHasRemoteUrl, sourceLocalPathSkipWarning, type SourceRow } from '../core/sources-load.ts';
 import { isConnectorSourceKind } from '../core/persistence/connector-identity.ts';
@@ -157,6 +159,17 @@ export async function dispatchAutopilotTick(
         await maybeDispatchConnectorSyncs(engine, queue, { slot, timeoutMs: fullCycleTimeoutMs, jsonMode });
       } catch (e) {
         if (jsonMode) process.stderr.write(JSON.stringify({ event: 'connector_sync_dispatch_failed', error: e instanceof Error ? e.message : String(e) }) + '\n');
+      }
+      // GST-2768: the conversation archive, beside the connectors. It runs only while it resolves on (personal brains
+      // by default), at most once per transcripts.archive.maintenance_floor_min, and never fails the tick: its
+      // outcome is recorded for doctor's transcript_archive_freshness.
+      try {
+        const { runArchiveMaintenance } = await import('../core/transcripts/archive-maintenance.ts');
+        const archived = await runArchiveMaintenance(engine, { runner: 'autopilot' });
+        if (jsonMode && archived.status === 'ran') process.stderr.write(JSON.stringify({ event: 'transcript_archive', status: archived.record?.status, written: archived.record?.written ?? 0, code: archived.code }) + '\n');
+        else if (!jsonMode && archived.status === 'ran') console.log(`[dispatch] transcript archive: ${archived.message}`);
+      } catch (e) {
+        if (jsonMode) process.stderr.write(JSON.stringify({ event: 'transcript_archive_failed', error: e instanceof Error ? e.message : String(e) }) + '\n');
       }
       // On restart the process-local clock starts overdue. If persisted
       // source timestamps say every source is fresh, advance the local
@@ -573,6 +586,8 @@ export function connectorSyncIntervalMs(config: unknown, baseIntervalMs: number)
     case 'github': return baseIntervalMs;
     case 'meetings': return syncIntervalMinutes(parsed, MEETINGS_DEFAULT_SYNC_INTERVAL_MIN)! * 60_000;
     case 'slack': return syncIntervalMinutes(parsed, SLACK_DEFAULT_SYNC_INTERVAL_MIN)! * 60_000;
+    case 'imessage': return syncIntervalMinutes(parsed, IMESSAGE_DEFAULT_SYNC_INTERVAL_MIN)! * 60_000;
+    case 'apple-contacts': return syncIntervalMinutes(parsed, APPLE_CONTACTS_DEFAULT_SYNC_INTERVAL_MIN)! * 60_000;
     default: return assertNever(kind);
   }
 }
