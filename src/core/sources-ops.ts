@@ -48,7 +48,7 @@ import {
   parseRemoteUrl,
   cloneRepo,
   validateRepoState,
-  isInsideGitRepo,
+  inGitCheckout,
   hasTrackedContent,
   RemoteUrlError,
   GitOperationError,
@@ -61,6 +61,7 @@ import { isSyncStrategy, type SyncStrategy } from './sync.ts';
 import { DEFAULT_CALENDAR_ID } from './google/types.ts';
 import { resolveSourceWithTier, type SourceTier } from './source-resolver.ts';
 import { deleteSourceRow } from './source-delete.ts';
+import { ensureOwnerOnlyMarkTriggersAtRun } from './access/owner-only-marks.ts';
 import { defaultCloneDir, isOwnedClone } from './url-clone.ts';
 import { hookSessionCwd } from './session-cwd.ts';
 
@@ -212,10 +213,14 @@ export interface AddSourceOpts {
     loopsExcludeLabels?: string[];
     /** Managed dir where pages are materialized. */
     dir: string;
-    /** Token acquisition: gbrain vault (default), a token-printing command, or an env var. */
-    access?: 'vault' | 'command' | 'env';
+    /** Token acquisition: gbrain vault (default), a token-printing command, an env var, or mail read through gbrain.io. */
+    access?: 'vault' | 'command' | 'env' | 'gbrainio';
     tokenCommand?: string;
     tokenEnv?: string;
+    /** The gbrainio command line for access 'gbrainio' (`g_gbrainio_command`). */
+    gbrainioCommand?: string;
+    /** One address or @domain per line; their threads become owner-only pages (`g_private_senders_file`). */
+    privateSendersFile?: string;
   };
   /**
    * Register a meetings-kind source (meeting notes from a provider API). The
@@ -229,6 +234,10 @@ export interface AddSourceOpts {
    * `tokenEnv`; no secret lands in sources.config. See src/core/slack/.
    */
   slack?: import('./slack/source-add.ts').AddSourceSlackOpts;
+  /** Register an imessage-kind source (the GBrain Helper on this Mac); always database-recorded and owner-only. See src/core/imessage/. */
+  imessage?: import('./imessage/source-add.ts').AddSourceIMessageOpts;
+  /** Register an apple-contacts source (GBrain Helper's Contacts route over the network); owner-only. See src/core/apple-contacts/. */
+  appleContacts?: import('./apple-contacts/source-add.ts').AddSourceAppleContactsOpts;
 }
 
 export interface RemoveSourceOpts {
@@ -437,10 +446,18 @@ export async function assertNoOverlappingPath(
  * pages into --dir, inside a Git checkout that no other source covers (a nested
  * root would import every page twice).
  */
-async function insertApiSource(engine: BrainEngine, opts: AddSourceOpts, kind: 'meetings' | 'slack'): Promise<void> {
+async function insertApiSource(engine: BrainEngine, opts: AddSourceOpts, kind: 'meetings' | 'slack' | 'imessage' | 'apple-contacts'): Promise<void> {
+  if (kind === 'imessage') {
+    const { imessageSourceConfig } = await import('./imessage/source-add.ts');
+    await engine.executeRaw('INSERT INTO sources (id, name, local_path, config) VALUES ($1, $2, NULL, $3::text::jsonb)',
+      [opts.id, opts.name ?? opts.id, JSON.stringify(imessageSourceConfig(opts.imessage!, opts.federated))]);
+    // GST-3032: with a delete trigger missing, removing this source later would leave no marks, so lineage reads closed now.
+    await ensureOwnerOnlyMarkTriggersAtRun(engine, true);
+    return;
+  }
   const { chooseMeetingsRecord, meetingsSourceConfig } = await import('./meetings/source-add.ts');
   const { slackSourceConfig } = await import('./slack/source-add.ts');
-  const request = kind === 'slack' ? opts.slack! : opts.meetings!;
+  const request = kind === 'apple-contacts' ? opts.appleContacts! : kind === 'slack' ? opts.slack! : opts.meetings!;
   const choice = chooseMeetingsRecord(opts.id, request.record, request.dir, kind);
   if (choice.dir) {
     const overlap = (await engine.executeRaw<{ id: string; local_path: string }>('SELECT id,local_path FROM sources WHERE local_path IS NOT NULL'))
@@ -452,16 +469,20 @@ async function insertApiSource(engine: BrainEngine, opts: AddSourceOpts, kind: '
   await engine.executeRaw(
     `INSERT INTO sources (id, name, local_path, config)
          VALUES ($1, $2, $3, $4::text::jsonb)`,
-    [opts.id, opts.name ?? opts.id, choice.dir, JSON.stringify(kind === 'slack' ? slackSourceConfig(opts.slack!, choice, opts.federated, false)
+    [opts.id, opts.name ?? opts.id, choice.dir, JSON.stringify(kind === 'apple-contacts'
+      ? (await import('./apple-contacts/source-add.ts')).appleContactsSourceConfig(opts.appleContacts!, choice, opts.federated)
+      : kind === 'slack' ? slackSourceConfig(opts.slack!, choice, opts.federated, false)
       : meetingsSourceConfig(opts.meetings!, choice, opts.federated, false))],
   );
+  // GST-3032: an apple-contacts source is owner-only, so lineage reads close now, as for imessage.
+  if (kind === 'apple-contacts') await ensureOwnerOnlyMarkTriggersAtRun(engine, true);
 }
 
 export async function addSource(
   engine: BrainEngine,
   opts: AddSourceOpts,
 ): Promise<SourceRow> {
-  if(await managedPersistenceEnabled(engine))return (await import('./persistence/managed-sources.ts')).addManagedSource(engine,opts);
+  opts = await (await import('./source-default-search.ts')).withDefaultSearchChoice(engine, opts); if(await managedPersistenceEnabled(engine))return (await import('./persistence/managed-sources.ts')).addManagedSource(engine,opts);
   await assertUnmanagedCanonicalWriter(engine, 'sources add');
   validateSourceId(opts.id);
 
@@ -521,7 +542,7 @@ export async function addSource(
     !!opts.localPath &&
     !opts.remoteUrl &&
     !opts.github &&
-    !opts.google && !opts.meetings && !opts.slack;
+    !opts.google && !opts.meetings && !opts.slack && !opts.imessage && !opts.appleContacts;
   if (existing.length > 0 && !attachPath) {
     const pathNote = existing[0]!.local_path
       ? ` with local_path ${existing[0]!.local_path}`
@@ -697,8 +718,8 @@ export async function addSource(
            VALUES ($1, $2, $3, $4::text::jsonb)`,
       [opts.id, displayName, finalPath, JSON.stringify(config)],
     );
-  } else if (opts.meetings || opts.slack) {
-    await insertApiSource(engine, opts, opts.slack ? 'slack' : 'meetings');
+  } else if (opts.meetings || opts.slack || opts.imessage || opts.appleContacts) {
+    await insertApiSource(engine, opts, opts.appleContacts ? 'apple-contacts' : opts.imessage ? 'imessage' : opts.slack ? 'slack' : 'meetings');
   } else {
     // ── Path B: --path or no path (existing behavior, pre-v0.28) ─────────
     // #2707: only validate when the path actually exists — a not-yet-created
@@ -707,8 +728,9 @@ export async function addSource(
     // report ("plain directory accepted, sync fails later") rather than a
     // broader "does this path exist" check nobody asked for.
     //
-    // Both isInsideGitRepo AND hasTrackedContent must hold. isInsideGitRepo
-    // alone lets through a `git init`ed-but-never-committed directory (fails
+    // GST-2732: a plain folder outside any git repository registers as a plain
+    // directory (sync imports its files without Git, #7973). Inside a
+    // repository, hasTrackedContent must hold: isInsideGitRepo alone lets through a `git init`ed-but-never-committed directory (fails
     // sync's "No commits in repo ..."), AND an empty-commit-then-untracked-
     // files directory (git resolves HEAD fine but the tree is empty — the
     // exact silent-staleness footgun #2707(c) describes: sync "succeeds"
@@ -718,7 +740,8 @@ export async function addSource(
       opts.localPath &&
       !opts.force &&
       existsSync(opts.localPath) &&
-      (!isInsideGitRepo(opts.localPath) || !hasTrackedContent(opts.localPath))
+      inGitCheckout(opts.localPath) &&
+      !hasTrackedContent(opts.localPath)
     ) {
       const q = shellQuote(opts.localPath);
       throw new SourceOpError(
@@ -928,6 +951,8 @@ export interface RemoveResult {
   clone_path: string | null;
   /** #7646: why a gbrain-managed clone was left on disk (`relative_path`: its stored path names no fixed directory). */
   clone_skipped_reason?: 'relative_path';
+  /** GST-3022: chat-day files under .gbrain-owned/<id>/ the removal takes out in one commit (or keeps, with keepStorage). */
+  owned_files?: number;
   dryRun: boolean;
 }
 
@@ -970,6 +995,7 @@ export async function removeSource(
   }
 
   const pageCount = await countAllPages(engine, opts.id);
+  const ownedFiles = await (await import('./owned-folder/remove.ts')).previewOwnedRemoval(engine, opts.id);
 
   if (opts.dryRun) {
     return {
@@ -977,6 +1003,7 @@ export async function removeSource(
       pages_deleted: pageCount,
       clone_removed: false,
       clone_path: src.local_path,
+      ...(ownedFiles ? { owned_files: ownedFiles } : {}),
       dryRun: true,
     };
   }
@@ -1040,13 +1067,14 @@ export async function removeSource(
     }
   }
 
-  await deleteSourceRow(engine, opts.id);
+  await (await import('./owned-folder/remove.ts')).removeOwnedFolderThen(engine, opts.id, { keep: opts.keepStorage }, () => deleteSourceRow(engine, opts.id));
 
   return {
     id: opts.id,
     pages_deleted: pageCount,
     clone_removed: cloneRemoved,
     clone_path: src.local_path,
+    ...(ownedFiles ? { owned_files: ownedFiles } : {}),
     ...(cloneSkippedReason ? { clone_skipped_reason: cloneSkippedReason } : {}),
     dryRun: false,
   };

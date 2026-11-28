@@ -12,7 +12,7 @@ import { EXPIRED_ARCHIVE_SQL, removedSourceScrubCtes } from '../source-delete.ts
 import { parseSourceConfig } from '../sources-load.ts';
 import { redactSourceConfig } from '../source-config-redact.ts';
 import { discoverGitRoot } from '../sync-git.ts';
-import { isInsideGitRepo, hasTrackedContent } from '../git-remote.ts';
+import { inGitCheckout, hasTrackedContent } from '../git-remote.ts';
 import { containsPath, getWorktreeBinding, humanManifestProgress, type WorktreeBinding, type WorktreeManifest, worktreeManifest } from './ownership.ts';
 import { manifestDifferences, storedManifestScope, type WorktreeManifestScope } from './worktree-manifest.ts';
 import { hostIdFor } from './identity.ts';
@@ -30,6 +30,7 @@ import { sourceCheckoutMissingRefusal } from './verb-errors.ts';
 import { assertWriterAdminState, WRITER_INSPECTION_HINT } from './admin-intent.ts';
 import { assertWriterAdminUnlocked } from './admin-lock.ts';
 import { rebindContentReceipts } from '../shared-skills/receipt-root.ts';
+import { sqlContentReceiptStore } from '../engine-sql/writer-admin.ts';
 import { assertLinkedWorktreeIntact } from './worktree-link.ts';
 
 export interface SourceLifecycleInput {
@@ -62,6 +63,11 @@ function retireSuperseded(row:TopologyChange):OperationError{
     {fix:ownerStatusFix(row.source_id)});
 }
 /** A prior receipt of this request_id, replayed; a retire admission (#8984) returns null so the run resumes. */
+/** The arguments a lifecycle request id is bound to (its receipt digest). */
+export function topologyIntent(input:SourceLifecycleInput):Record<string,unknown>{
+  return {...input,requestId:undefined,dryRun:undefined,automaticClaim:undefined};
+}
+
 function replayTopologyChange(row:TopologyChange|null):Record<string,unknown>|null{
   if(!row||isRetireAdmission(row))return null;
   if(isSupersededRetire(row))throw retireSuperseded(row);
@@ -145,11 +151,12 @@ export async function runManagedSourceLifecycle(engine:BrainEngine,input:SourceL
   if(['remove','purge','archive'].includes(input.operation)&&input.sourceId==='default') throw opError('invalid_params','The default source cannot be removed or archived.',
     `The default source holds the brain's primary pages and always stays registered. ${input.operation} a named source instead; the command in fix lists them.`,{fix:sourcesListFix()});
   const principal=await topologyPrincipal(engine);
-  const intent={...input,requestId:undefined,dryRun:undefined,automaticClaim:undefined};
+  const intent=topologyIntent(input);
   const prior=await priorTopologyChange(engine,principal,requestId,intent);
   const replayed=replayTopologyChange(prior);
   if(replayed) return replayed;
-  if(input.requireGitContent&&input.path&&(!isInsideGitRepo(input.path)||!hasTrackedContent(input.path)))
+  // GST-2732: a plain folder outside any repository registers as one; a repository with nothing committed still refuses (#2707).
+  if(input.requireGitContent&&input.path&&(!existsSync(input.path)||inGitCheckout(input.path)&&!hasTrackedContent(input.path)))
     throw opError('not_a_git_repo','The source path must contain committed Git content. Use --force to register an ordinary directory.',
       `Commit the content in that directory with git first, or, if '${input.sourceId}' is meant to be a plain directory, rerun the add with --force (sync then imports its files without Git; a file removed from it keeps its page); nothing was registered.`);
   if(input.operation==='reclone'||input.operation==='add'&&input.remoteUrl){
@@ -175,6 +182,9 @@ export async function runManagedSourceLifecycle(engine:BrainEngine,input:SourceL
   if(input.expectedIncarnation&&input.expectedIncarnation!==before?.incarnation) throw opError('source_changed','The source was replaced.',
     `Source '${input.sourceId}' was removed and re-added after expected_incarnation was read, so nothing was changed. Read its current incarnation with the command in fix and confirm the ${input.operation} still applies before running it again.`,
     {fix:ownerStatusFix(input.sourceId)});
+  if(!input.dryRun&&input.confirmDestructive&&(input.operation==='remove'||input.operation==='purge'&&(input.expiredOnly||before?.archived))
+    &&parseSourceConfig(before?.config).kind==='apple-contacts')
+    await (await import('../apple-contacts/person-facts.ts')).retireAllPersonFacts(engine,input.sourceId);
   // #5200 (W14 P1.4): only an operation that compares or records checkout bytes hashes the manifest (add at an existing
   // root, claim, rebind, restore; reclone hashes in topology-clone.ts). Retiring a source (archive, remove, purge) compares
   // nothing, so when every binding already carries a verified digest it skips the walk and refreshes the stored manifest's
@@ -361,7 +371,7 @@ export async function runManagedSourceLifecycle(engine:BrainEngine,input:SourceL
         await tx.executeRaw("DELETE FROM op_checkpoints WHERE op='managed-sync' AND completed_keys->0->>'sourceId'=$1",[input.sourceId]);
       }
       if(source&&!['remove','purge'].includes(input.operation)) await supersedeTopologyRetires(tx,input.sourceId,source.incarnation,principal,requestId);
-      const contentReceipts=input.operation==='rebind'?await rebindContentReceipts(tx,worktrees,hostIdFor(tx),relocated?undefined:[input.sourceId]):[];
+      const contentReceipts=input.operation==='rebind'?await rebindContentReceipts(sqlContentReceiptStore(tx),worktrees,hostIdFor(tx),relocated?undefined:[input.sourceId]):[];
       await advanceTopology(tx,worktrees);
       for(const id of worktrees){
         const [host]=await tx.executeRaw<{local_path:string}>('SELECT local_path FROM persistence_host_bindings WHERE worktree_id=$1::uuid AND host_id=$2::uuid',[id,hostIdFor(tx)]);

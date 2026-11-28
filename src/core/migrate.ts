@@ -5,7 +5,7 @@ import { resolveSchemaLockTimeoutMs, schemaLockBlockedError } from './postgres-e
 import { SCHEMA_MIGRATION_LOCK_APPLICATION_NAME } from './postgres-engine/init-schema-lock.ts';
 import { assertSchemaMigrationLockHeld, withSchemaMigrationLock } from './schema-migration-lock.ts';
 import { MIGRATIONS } from './schema-migrations/registry.generated.ts';
-import { hasPendingMigrations } from './migrate-pending.ts';
+import { hasPendingMigrations, noteSchemaVersion } from './migrate-pending.ts';
 import { assertOwnedTableShapes } from './owned-table-shapes.ts';
 import { runMigrationStatement, setQuietMigrationNotices } from './schema-migrations/helpers.ts';
 import { MIGRATION_PRELUDES, runMigrationPrelude } from './migration-preludes.ts';
@@ -17,7 +17,8 @@ import {
   isRetryableConnError,
 } from './retry-matcher.ts';
 import { repairTimelineDedupIndex } from './timeline-dedup-repair.ts';
-import { hardenFunctionSearchPaths } from './function-search-path.ts';
+import { hardenFailureLine, hardenFunctionSearchPaths } from './function-search-path.ts';
+import { ensureOwnerOnlyMarkTriggersAtRun } from './access/owner-only-marks.ts';
 import { resumePageRevisionBackfill } from './page-state/revision-backfill-schema.ts';
 import { repairPagesUpsertArbiter } from './pages-upsert-arbiter.ts';
 import { repairLinkSourceCheck, LINK_SOURCE_GATE_MIGRATION_VERSION } from './link-source-check-repair.ts';
@@ -380,6 +381,7 @@ export async function runMigrations(engine: BrainEngine): Promise<{ applied: num
 async function runMigrationsLocked(engine: BrainEngine): Promise<{ applied: number; current: number }> {
   const currentStr = await engine.getConfig('version');
   const current = parseInt(currentStr || '1', 10);
+  noteSchemaVersion(engine, current);
 
   // Sort by version ascending so array insertion order doesn't affect
   // correctness. Migrations MUST run in version order; if v16 accidentally
@@ -463,8 +465,9 @@ async function runMigrationsLocked(engine: BrainEngine): Promise<{ applied: numb
           + 'ALTER FUNCTION needs the owner. Run gbrain doctor for the SQL to run as that role.\n');
       }
     } catch (e) {
-      process.stderr.write(`  search_path: pg_temp not restored on gbrain functions (${e instanceof Error ? e.message : String(e)}); gbrain doctor (function_search_path) names them\n`);
+      process.stderr.write(hardenFailureLine(e));
     }
+    await ensureOwnerOnlyMarkTriggersAtRun(engine, nameLeftovers);
   };
   if (pending.length === 0) {
     await harden(false);
@@ -510,6 +513,7 @@ async function runMigrationsLocked(engine: BrainEngine): Promise<{ applied: numb
         // Update version after both SQL and handler succeed. Inside the same
         // catch so a stamp-write failure is also NAMED in quiet mode.
         await engine.setConfig('version', String(m.version));
+        noteSchemaVersion(engine, m.version);
       } catch (err) {
         // Quiet fresh-install replay: name the failing migration — without the
         // per-step lines, the error would otherwise be anonymous.
@@ -542,8 +546,8 @@ async function runMigrationsLocked(engine: BrainEngine): Promise<{ applied: numb
 /** One migration's full body (SQL + handler + verify), extracted so the
  *  runMigrations loop can name the failing migration in quiet-replay mode. */
 async function applyOneMigration(engine: BrainEngine, m: Migration): Promise<void> {
-    // Pick SQL: engine-specific `sqlFor` wins over engine-agnostic `sql`.
-    const sql = m.sqlFor?.[engine.kind] ?? m.sql;
+    // Pick SQL: engine-specific `sqlFor` wins over `sql`; Rust has no dialect (D18) and its runMigration refuses raw_sql.
+    const sql = (m.sqlFor as Partial<Record<string, string>> | undefined)?.[engine.kind] ?? m.sql;
 
     if (sql) {
       try {

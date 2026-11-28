@@ -54,7 +54,7 @@ import { fenceReceiptLocation } from '../fence-repair/refusal.ts';
 import { managedSyncWriteDiagnostic, writeWaitOf } from './sync-write-diagnostic.ts';
 import { checkpointSuperseded } from './sync-checkpoint-replaced.ts';
 import { publicFailureDetail } from './publication-failure.ts';
-import { dependentHold, fileDriftHold, sharedOriginSurvivor, fileChangedAfterAdmission, headCommittedBytes, liveRevision, idempotentDeletionProof, originFaultHold, pageChangeProof, pageChangedHold, pinnedWorktreeConflict, receiptPageFaultHold, worktreeDirtyHold } from './sync-page-fault.ts';
+import { dependentHold, fileDriftHold, sharedOriginSurvivor, fileChangedAfterAdmission, heldDeletionHeadMoved, headCommittedBytes, liveRevision, idempotentDeletionProof, originFaultHold, pageChangeProof, pageChangedHold, pinnedWorktreeConflict, receiptPageFaultHold, worktreeDirtyHold } from './sync-page-fault.ts';
 import { faultPoint } from './fault-points.ts';
 import { syncReceiptWait } from './sync-receipt-wait.ts';
 import { directoryAt, filterOwnedRefusal, freezeFaultHold, noteFrozen, nullBytesRefusal } from './sync-entry-fault.ts';
@@ -481,11 +481,11 @@ async function freezeEntryOnce(engine: BrainEngine, cursor: Cursor, key: string,
     }
     // #6712 PR 1: an import whose page moved since its file was last imported runs only as a proven no-op (sync-prescreen.ts).
     // #7931: a file that holds the page as prepareFileTarget and repair file-drift read it (format-insensitive) is one too;
-    // GST-2568: and so is a page that holds its file's baseline (or an earlier committed version) in that same reading.
-    if (entry.drift && !occupantRebound && content !== null && snapshot && !(image ? sameImageBytes(imageBytes, snapshot.page)
+    // GST-2568: and so is a page that holds its file's baseline (or an earlier committed version) in that same reading. A streamed file is never compared, so it is held.
+    if (entry.drift && !occupantRebound && snapshot && (bodyRef !== null || content !== null && !(image ? sameImageBytes(imageBytes, snapshot.page)
       : await sameContentAtOrigin(engine, cursor, entry, key, snapshot, content, rawHash, lineEndingOnly, run.signal)
         || await fileMatchesSnapshot(engine, slug, content, snapshot, entry.sourcePath).catch(() => false) || await pageHoldsDriftBaseline(cursor.gitRoot, entry, async baseline => await sameContentAtOrigin(engine, cursor, entry, key, snapshot, baseline, null, false, run.signal, true)
-        || baseline !== null && onlyDerivedKeysAdded(baseline, snapshot.page.frontmatter) && await fileMatchesSnapshot(engine, slug, baseline, snapshot, entry.sourcePath).catch(() => false)))) {
+        || baseline !== null && onlyDerivedKeysAdded(baseline, snapshot.page.frontmatter) && await fileMatchesSnapshot(engine, slug, baseline, snapshot, entry.sourcePath).catch(() => false))))) {
       if (!holdsOn) throw syncRunRefusal('file_drift', 'An import would overwrite a database version of the page that sync never saw.', retry, `Page ${slug} in source ${cursor.sourceId} ${entry.drift === 'unknown' ? `differs from ${entry.path} and has no import record to tell whether the file or the database changed` : `changed in the database since ${entry.path} was last imported, and the file differs from it`}, so the run stopped before admitting it (sync.holds=fail).`);
       const proof = await pageChangeProof(engine, { sourceId: cursor.sourceId, incarnation: cursor.incarnation, pageId, expectedRevision: null }); assertActive();
       return { hold: fileDriftHold(entry, slug, pageId, frozenIntent, { sides: entry.drift, revision: snapshot.revision, proof, sharedOrigin: await sharedOriginSurvivor(engine, cursor.sourceId, entry.sourcePath), baseline: entry.driftBaseline ?? null }) };
@@ -537,7 +537,7 @@ async function freezeNext(engine: BrainEngine, cursor: Cursor, key: string, asse
   if (blockedOn && 'requestId' in frozen && cursor.entries[index]) frozen = { hold: dependentHold(cursor.entries[index]!, frozen.slug, frozen.pageId, frozen.intent, blockedOn) };
   if ('hold' in frozen) {
     return { held: true, saved: await saveCursor(engine, key, cursor, { ...withHeldKeys(advanceHeld(cursor, undefined, index), frozen.hold), ...(frozen.overtaken ? { overtaken: true as const } : {}) },
-      false, assertActive, heldWrite(cursor, frozen.hold, observedAt)) };
+      false, assertActive, heldWrite(cursor, frozen.hold, observedAt, cursor.entries[index])) };
   }
   return { frozen, ...(deferredAt !== undefined ? { deferredAt } : {}) };
 }
@@ -581,8 +581,8 @@ async function managedDryRun(engine: BrainEngine, value: Cursor, base: Cursor, r
 const holdClear = (cursor: Cursor, path: string | null | undefined, observedAt: string) => path
   ? (tx: BrainEngine) => clearGitHold(tx, { sourceId: cursor.sourceId, incarnation: cursor.incarnation, path, observedAt }) : undefined;
 /** #5988: the hold write that commits with the cursor step passing a held entry. */
-const heldWrite = (held: Cursor, hold: HeldEntry, observedAt: string) => (tx: BrainEngine) => writeGitHold(tx, { source_id: held.sourceId, incarnation: held.incarnation, ...hold,
-  observed_at: observedAt, run_id: held.runId, mode: 'managed' });
+const heldWrite = (held: Cursor, hold: HeldEntry, observedAt: string, entry: { basisMoved?: true; retryOnly?: true } | undefined) => (tx: BrainEngine) => writeGitHold(tx, { source_id: held.sourceId,
+  incarnation: held.incarnation, ...hold, meta: { ...hold.meta, ...(entry?.basisMoved ? { basis_moved: true as const } : {}), ...(entry?.retryOnly ? { retry_only: true as const } : {}) }, observed_at: observedAt, run_id: held.runId, mode: 'managed' });
 
 /** #6278: the terminal code an owner stamps on a request whose preparation never settled within its attempts (Lane A, consumer.ts). */
 export const PREPARATION_STALLED = 'preparation_stalled';
@@ -620,7 +620,7 @@ async function holdUnderGate(engine: BrainEngine, input: { cursor: Cursor; key: 
         AND ${SYNC_PAGE_KINDS_SQL} AND intent->>'index'=$3 AND state IN ('failed','cancelled','conflict')`, [cursor.binding.worktree_id, cursor.runId, String(index)]);
       const converted = [...new Set([...(cursor.convertedFromFailed ?? []), ...stale.map(row => row.request_id), pending.requestId])];
       return writeCursor(tx, key, cursor, withHeldKeys(advanceHeld(base, converted, index), input.hold), async inner => {
-        await heldWrite(cursor, input.hold, input.observedAt)(inner);
+        await heldWrite(cursor, input.hold, input.observedAt, cursor.entries[index])(inner);
         await recordSyncConversion(inner, cursor.sourceId, cursor.incarnation, { request_id: pending.requestId, path: pending.intent.path ?? null, slug: pending.slug, run_id: cursor.runId, outcome: 'held' });
       }, true);
     });
@@ -1460,7 +1460,7 @@ async function runManagedSync(engine: BrainEngine, opts: SyncOpts, slice: { maxP
   /** One cursor's drain (or, #6712 PR 4b, one round batch of a live pass): the freeze, screen, waive, group, admit, await and settle loop. */
   const live: { cursor: Cursor | null } = { cursor: null };
   const drainCursor = async (from: Cursor, startupConfig: Awaited<ReturnType<typeof preparationConfigView>>,
-    sliceBase?: { started: number; pages: number }): Promise<SyncResult | Cursor> => {
+    sliceBase?: { started: number; pages: number; committed?: (index: number) => void }): Promise<SyncResult | Cursor> => {
     let cursor = from;
     try {
       frozenRun.screen = company ? null : await loadSyncScreenRun(startupConfig, cursor.sourceId, cursor.processingOptions ?? processingOptions, authority.writer.remote);
@@ -1477,6 +1477,7 @@ async function runManagedSync(engine: BrainEngine, opts: SyncOpts, slice: { maxP
       if (opts.capacityPreflight && !cursor.done) await preflightSyncCapacity(engine, { root: cursor.root, writer: cursor.authority.writer, entries: cursor.entries.slice(cursor.index) });
       opts.onProgress?.({ phase: 'managed_sync.start', bankedFiles: cursor.index, total: cursor.entries.length });
       while (!cursor.done) {
+        if (engine.kind === 'pglite') await new Promise(resolve => setImmediate(resolve));
         assertActive();
         // #6712 PR 4b: a pass's batch ends at its last entry; its stamp is its own batch or rides the last import (#6926, `folded`).
         if (cursor.passId && (!cursor.stamp || cursor.entries.length > 0) && !cursor.pending && cursor.index >= cursor.entries.length && !cursor.deferred?.length) return cursor;
@@ -1508,7 +1509,7 @@ async function runManagedSync(engine: BrainEngine, opts: SyncOpts, slice: { maxP
           const next = await freezeNext(engine, cursor, key, assertActive, frozenRun, observedAt);
           if ('saved' in next) {
             cursor = next.saved;
-            opts.onProgress?.({ phase: 'managed_sync.page_committed', bankedFiles: cursor.index, ...(next.held ? {} : { total: cursor.entries.length, waived: true }) }); assertActive();
+            opts.onProgress?.({ phase: 'managed_sync.page_committed', bankedFiles: cursor.index, ...(next.held ? {} : { total: cursor.entries.length, waived: true }) }); sliceBase?.committed?.(cursor.index); assertActive();
             if (next.held && slice && (cursor.index - sliceFirstIndex >= slice.maxPages || performance.now() - sliceStarted >= slice.maxMs)) return result(cursor, 'partial', 'writer_yield');
             continue;
           }
@@ -1534,7 +1535,7 @@ async function runManagedSync(engine: BrainEngine, opts: SyncOpts, slice: { maxP
             holdClear(screened, pending.intent.path, observedAt)), tx => currentCursor(tx, key, screened), signal);
         if (waived) {
           cursor = waived;
-          opts.onProgress?.({ phase: 'managed_sync.page_committed', bankedFiles: cursor.index, total: cursor.entries.length, waived: true });
+          opts.onProgress?.({ phase: 'managed_sync.page_committed', bankedFiles: cursor.index, total: cursor.entries.length, waived: true }); sliceBase?.committed?.(cursor.index);
           assertActive();
           // A skipped entry still counts toward the caller's slice, so a sliced run yields at the same positions.
           if (slice && (cursor.index - sliceFirstIndex >= slice.maxPages || performance.now() - sliceStarted >= slice.maxMs)) return result(cursor, 'partial', 'writer_yield');
@@ -1572,8 +1573,8 @@ async function runManagedSync(engine: BrainEngine, opts: SyncOpts, slice: { maxP
         // #6712 PR 4b (design v3.2 §2): a pass's write refused because its file changed after admission is the level moving, not a
         // page failure: the entry is passed over and the next round classifies the new level (a level that never settles ends the
         // pass not_converged); its receipt read again (same level: an uncommitted edit) and a pinned-worktree conflict hold worktree_dirty below. So is an import whose
-        // page identity another writer changed after the freeze (a repair created the page at its slug): its page moved.
-        if (cursor.passId && ((fileChangedAfterAdmission(done) && !passedOverBefore(cursor.passId, pending.requestId)) || (done.error_code === 'page_identity_changed'
+        // page identity another writer changed after the freeze (a repair created the page at its slug): its page moved. GST-3648: a held deletion too.
+        if (cursor.passId && (((fileChangedAfterAdmission(done) || heldDeletionHeadMoved(done)) && !passedOverBefore(cursor.passId, pending.requestId)) || (done.error_code === 'page_identity_changed'
           && await liveRevision(engine, context.sourceId, pending) !== (pending.intent.expected_revision == null ? null : String(pending.intent.expected_revision))))) {
           cursor = await saveCursor(engine, key, cursor, committedPast({ ...cursor, counts: { ...cursor.counts } }, pending));
           await faultPoint('sync:passed_over', { sourceId: cursor.sourceId, path: pending.intent.path ?? undefined });
@@ -1585,7 +1586,7 @@ async function runManagedSync(engine: BrainEngine, opts: SyncOpts, slice: { maxP
             remote: authority.writer.remote, waitMs: opts.drainStartedAt ? syncReceiptWait().drain : syncReceiptWait().pass, signal });
           if ('result' in settled) return settled.result;
           cursor = settled.cursor;
-          opts.onProgress?.({ phase: 'managed_sync.page_committed', bankedFiles: cursor.index, total: cursor.entries.length });
+          opts.onProgress?.({ phase: 'managed_sync.page_committed', bankedFiles: cursor.index, total: cursor.entries.length }); sliceBase?.committed?.(cursor.index);
           continue;
         }
         if (pending.intent.kind === 'managed_sync_checkpoint' && cursor.passId) return { ...cursor, pending: undefined, done: true };
@@ -1600,7 +1601,7 @@ async function runManagedSync(engine: BrainEngine, opts: SyncOpts, slice: { maxP
         const next: Cursor = committedPast({ ...cursor, ...committedBreaker(cursor), counts: { ...cursor.counts }, progress: stampProgress(cursor.progress, cursor.index, cursor.index + 1, drainStartedAt) }, pending);
         countCommitted(next.counts, pending, done.outcome);
         cursor = await saveCursor(engine, key, cursor, next);
-        opts.onProgress?.({ phase: 'managed_sync.page_committed', bankedFiles: cursor.index, total: cursor.entries.length }); if (next.counts.folded) return cursor;
+        opts.onProgress?.({ phase: 'managed_sync.page_committed', bankedFiles: cursor.index, total: cursor.entries.length }); if (next.counts.folded) return cursor; sliceBase?.committed?.(cursor.index);
         // F4b: PGLite plans the rest of a large sync against fresh statistics (spec Addendum A item 2).
         if (analyzeEvery > 0 && cursor.index % analyzeEvery === 0) await maybeRefreshPlannerStats(engine, 'managed_sync', { throttle: false }).catch(() => undefined);
         assertActive();

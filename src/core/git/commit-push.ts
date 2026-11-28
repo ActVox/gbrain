@@ -25,20 +25,30 @@
  * (#7010; the owner's Git effects publish this way). CLI-only; never exposed
  * over MCP (it pushes with host credentials).
  */
-import { appendFileSync, copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { rangeSecretRefusal, scanRange } from './range-secret-scan.ts';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { execFileSync } from '../spawn.ts';
-import { gitChildEnv, literalPathspecs } from '../git-env.ts';
-import { GIT_ENV, GIT_ENV_AUTH, GIT_SSRF_SUBCOMMAND_FLAGS, ownRemoteTransportFlags as transportFlags } from '../git-transport.ts';
+import { DEFAULT_SCAN_TIMEOUT_MS, rangeSecretRefusal, scanRange } from './range-secret-scan.ts';
+import { loadWorkspaceAllowlist } from '../secret-scan-allowlist.ts';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { literalPathspecs } from '../git-env.ts';
+import { git, gitOk, type GitRun } from './git-run.ts';
+export type { SkippedPath } from './skipped-paths.ts';
+import { assertNoUnmergedPaths, withoutUnmergedPaths, checkoutBehindStrayGitfile, directoryStatus, worktreeOfGitdir, flaggedChanges, stagedRemovals, STAGED_FOR_REMOVAL_WHY, unindexedFiles, unstagedPaths, type SkippedPath } from './skipped-paths.ts';
+import { GIT_SSRF_SUBCOMMAND_FLAGS, ownRemoteTransportFlags as transportFlags } from '../git-transport.ts';
+import { canonicalFilesystemPath } from '../persistence/root-registry.ts';
 import { assertManagedFilesystemWrite, hasFilesystemPublication, managedFilesystemRootFor, type ManagedFilesystemRoot } from '../persistence/filesystem-guard.ts';
 import { acquireNativeLock, acquireNativeLockSync, type NativeLockSyncHandle } from '../persistence/native-lock.ts';
-import { recordCommit, recordIntent } from './commit-ledger.ts';
+import { pushableHead, recordCommit, recordIntent } from './commit-ledger.ts';
+import { isPidAlive } from '../autopilot-lock.ts';
+import { CREDENTIAL_STATE_NAME, credentialRefusal, pushCredentialRefusedError, readCredentialRefusalFile, recordCredentialRefusalFile, type CredentialRefusalState } from './push-credential.ts';
 import { OperationError, opError } from '../ops/contract.ts';
-import { shellQuote, type Action } from '../agent-output.ts';
-import { isSyncable, resolveSlugForPath } from '../sync.ts';
-import { isDeclaredDbOnlySlug, storageConfigFromYaml, unresolvedDbOnlyIn, type StorageConfig } from '../storage-config.ts';
+import { shellQuote, type Action, type Notice } from '../agent-output.ts';
+import { onPushMode, redactUnpushed, spoolSealer, type RedactOutcome } from './redact-unpushed.ts';
+import { isSyncable } from '../sync.ts';
+import { untrackAdmitted, untrackTargets, type UntrackPageVerdict } from './untrack-admission.ts';
+export { untrackAdmitted, untrackPageCandidates } from './untrack-admission.ts';
+import { relativeEscapesRoot } from '../path-confine.ts';
+import { assertNotOwnedPaths } from '../owned-folder/paths.ts';
 
 export const COMMIT_LOCK_NAME = 'brain-commit.lock';
 /** Taken by pre-#6530 helpers and hooks; held too so they still exclude us during the mixed-version window. */
@@ -46,6 +56,8 @@ export const LEGACY_PUSH_LOCK_NAME = 'gbrain-push.lock';
 export const COMMIT_LOCK_ENV = 'BRAIN_COMMIT_LOCK_HELD';
 export const PUBLISH_LOCK_NAME = 'brain-publish.lock';
 const PUBLISH_REQUEST_NAME = 'brain-publish.requested';
+/** Who holds brain-publish.lock: `{ pid, since, command }`, written by the holder after it takes the lock, so a publish that finds it busy can name it. */
+const PUBLISH_HOLDER_NAME = 'brain-publish.holder';
 const CONFLICT_STATE_NAME = 'brain-integrate-conflict.json';
 /** Write-through files gbrain wrote but could not commit (lock busy past the short budget, or a refused commit): one `<iso>\t<json path>` line each. */
 const PENDING_NAME = 'brain-writethrough-pending.log';
@@ -85,6 +97,9 @@ export interface CommitPushResult {
   superseded_remote_paths?: string[];
   /** A managed canonical worktree: the named paths were committed (or had no change) and nothing was pushed. */
   managed?: true;
+  /** GST-2988 (`secrets.on_push` redact): values that look like secrets in the unpushed commits were replaced by store markers before the push. */
+  redaction?: Pick<RedactOutcome, 'values' | 'rebuilt' | 'old_head' | 'new_head' | 'push_target' | 'backup_ref' | 'held' | 'held_commit' | 'side_refs' | 'unsigned' | 'spooled' | 'map' | 'rules'>;
+  notices?: Notice[];
   /** Managed only: commits on the branch its upstream lacks as last fetched; null when no fetched upstream can be read. */
   unpublished?: number | null;
   /** Managed only: the branch's configured upstream (`origin/main`); null when it names none. */
@@ -124,8 +139,6 @@ export interface CommitPushOptions {
   branch?: string;
   /** Push-only: never advance the checkout and skip its pre-push hook (a managed canonical worktree; see the header). */
   keepCheckout?: boolean;
-  /** Before pushing, scan what the commits the upstream lacks add (messages, added lines, merge resolutions) and refuse `publish_secret_found` on a finding: the gate for automatic publishes of commits gbrain did not write. */
-  scanSecrets?: boolean;
   /** The secret scan's time budget (`--scan-timeout`; default 300 s) and where its progress lines go. */
   scanTimeoutMs?: number;
   scanProgress?: (line: string) => void;
@@ -133,6 +146,8 @@ export interface CommitPushOptions {
   pending?: boolean;
   /** `--untrack` (#7753): remove the named paths from Git and the index, keeping the files on disk. */
   untrack?: boolean;
+  /** GST-2964: what the brain says about the code-extension files an untrack in a managed canonical worktree names (read by src/commands/git.ts); absent, they refuse. */
+  untrackPages?: UntrackPageVerdict;
   /** Commit and publish files outside the configured source root(s): the user's explicit choice, or gbrain's own scaffolding at the checkout root. */
   allowOutsideSourceRoot?: boolean;
   /** `--base <path>=<blob>`: the blob (or `absent`) each named path had at HEAD when the writer read it; a moved one refuses `commit_base_moved`. */
@@ -148,46 +163,15 @@ interface Ctx {
   mergeRef: string;
   trackingRef: string;
   keepCheckout?: boolean;
-  scanSecrets?: boolean;
   scanTimeoutMs?: number;
+  /** One wall-clock bound for a publish: its scans, the redaction and the scans after it share scanTimeoutMs. */
+  deadline?: number;
   scanProgress?: (line: string) => void;
-}
-
-interface GitRun { code: number; stdout: string; stderr: string }
-
-function git(root: string, args: string[], opts: { auth?: boolean; timeoutMs?: number; env?: NodeJS.ProcessEnv; input?: string; maxBuffer?: number } = {}): GitRun {
-  const base = opts.auth ? { ...GIT_ENV_AUTH } : { ...GIT_ENV };
-  try {
-    const stdout = execFileSync('git', ['-C', root, ...args], {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      input: opts.input ?? '',
-      timeout: opts.timeoutMs ?? 60_000,
-      ...(opts.maxBuffer ? { maxBuffer: opts.maxBuffer } : {}),
-      env: gitChildEnv({ ...base, LC_ALL: 'C', LANGUAGE: 'C', ...opts.env }),
-    }).toString();
-    return { code: 0, stdout, stderr: '' };
-  } catch (e) {
-    const err = e as { status?: number | null; stdout?: Buffer | string; stderr?: Buffer | string; message?: string };
-    return {
-      code: typeof err.status === 'number' ? err.status : -1,
-      stdout: String(err.stdout ?? ''),
-      stderr: String(err.stderr ?? err.message ?? ''),
-    };
-  }
-}
-
-function gitOk(root: string, args: string[], what: string, opts: Parameters<typeof git>[2] = {}): string {
-  const r = git(root, args, opts);
-  if (r.code !== 0) {
-    throw opError('git_unavailable', `git ${what} failed in ${root}: ${r.stderr.trim().slice(0, 300) || `exit ${r.code}`}`,
-      `Run git status in ${root}, fix what git reports, then rerun the same gbrain git commit-push command.`);
-  }
-  return r.stdout.trim();
 }
 
 /** Remote operations: transport hardening on every call, credentials allowed, no prompt. */
 function remoteGit(root: string, sub: 'fetch' | 'push', args: string[], timeoutMs = 120_000): GitRun {
-  return git(root, [...transportFlags(), sub, ...GIT_SSRF_SUBCOMMAND_FLAGS, ...args], { auth: true, timeoutMs });
+  return git(root, [...transportFlags(), sub, ...GIT_SSRF_SUBCOMMAND_FLAGS, ...args], { auth: true, timeoutMs, returnStopped: true });
 }
 
 export function gitVersion(root: string): [number, number] {
@@ -209,11 +193,12 @@ export function commitPushCommand(root: string, paths: readonly string[], messag
 
 export function checkoutRoot(dir: string): string {
   const r = git(dir, ['rev-parse', '--show-toplevel']);
-  if (r.code !== 0 || !r.stdout.trim()) {
+  const top = (r.code === 0 && r.stdout.trim()) || checkoutBehindStrayGitfile(dir);
+  if (!top) {
     throw opError('commit_paths_invalid', `${dir} is not inside a git checkout.`,
       'Run the command inside the brain checkout or pass --path <checkout>.');
   }
-  return r.stdout.trim();
+  return worktreeOfGitdir(top);
 }
 
 function resolveCtx(root: string): Ctx {
@@ -327,9 +312,12 @@ export function scopePaths(root: string, paths: string[], cwd: string): string[]
   }
   const out: string[] = [];
   for (const p of paths) {
-    const abs = resolve(cwd, p);
+    // GST-2767: a path reached through a symlinked directory (a source path linked to a subdirectory of the checkout) names
+    // the file at its real location; only the parent is resolved, so a named symlink file stays itself.
+    const named = resolve(cwd, p);
+    const abs = join(canonicalFilesystemPath(dirname(named)), basename(named));
     const rel = relative(root, abs);
-    if (rel === '' || rel === '.' || rel.startsWith('..') || isAbsolute(rel)) {
+    if (rel === '' || rel === '.' || relativeEscapesRoot(rel)) {
       throw opError('commit_paths_invalid', `Path ${p} is ${rel === '' || rel === '.' ? 'the whole checkout' : 'outside the checkout'}.`,
         'Pass the explicit file(s) you wrote inside the checkout; a repo-wide commit would sweep up other writers\' files.', { detail: p });
     }
@@ -347,7 +335,7 @@ export function configuredSourceRoots(root: string): string[] {
   for (const raw of git(root, ['config', '--get-all', SOURCE_ROOT_CONFIG]).stdout.split('\n').map(v => v.trim()).filter(Boolean)) {
     const rel = (isAbsolute(raw) ? relative(root, raw) : raw).split('\\').join('/').replace(/^(\.\/)+/, '').replace(/\/+$/, '');
     if (rel === '' || rel === '.') return [''];
-    if (!rel.startsWith('..')) roots.push(rel);
+    if (!relativeEscapesRoot(rel)) roots.push(rel);
   }
   return roots.length ? [...new Set(roots)] : [''];
 }
@@ -403,9 +391,9 @@ function withRenamePartners(root: string, rel: string[], env?: NodeJS.ProcessEnv
   return [...out];
 }
 
-/** Index entries that differ from HEAD, whoever staged them, with rename detection off so both sides of a rename are listed. */
-function stagedPaths(root: string): string[] {
-  return git(root, ['diff', '--cached', '--no-renames', '--name-only', '-z']).stdout.split('\0').filter(Boolean);
+/** Index entries under `rel` that differ from HEAD, whoever staged them, with rename detection off so both sides of a rename are listed. */
+function stagedPaths(root: string, rel: string[]): string[] {
+  return git(root, ['diff', '--cached', '--no-renames', '--name-only', '-z', '--', ...literalPathspecs(rel)]).stdout.split('\0').filter(Boolean);
 }
 
 /** The index entries under `rel` as `ls-files -s` records, so a failed commit can put them back exactly. */
@@ -437,104 +425,24 @@ function restoreIndex(root: string, rel: string[], before: string[], flagged: st
  * `untrack`: commit the removal of the named paths instead (#7753); `db_only` (GST-2519, a managed canonical worktree)
  * admits only files under a storage.db_only dir HEAD's gbrain.yml declares (untrackAdmitted).
  */
-interface CommitScope { roots: string[]; lockPath: string; markHeld: boolean; bases?: ReadonlyMap<string, string>; untrack?: 'any' | { dbOnly: ManagedFilesystemRoot } }
+export interface CommitScope { roots: string[]; lockPath: string; markHeld: boolean; owned?: true; bases?: ReadonlyMap<string, string>; untrack?: 'any' | { dbOnly: ManagedFilesystemRoot; pages?: UntrackPageVerdict } }
 
 /** A named path `git add -A` left out of the index while still exiting 0 (GST-2116). */
-export interface SkippedPath { path: string; reason: 'assume_unchanged' | 'skip_worktree' | 'not_staged' }
-
-/** The flagged index entries in `listed` (`ls-files -v`: lower case for assume-unchanged, S for skip-worktree) whose bytes on disk HEAD lacks. A skip-worktree entry absent from disk is a sparse checkout, not a change. */
-function flaggedChanges(root: string, listed: string[]): SkippedPath[] {
-  const changed: SkippedPath[] = [];
-  const flagged = listed.filter(entry => /^[a-zS] /.test(entry));
-  const gitlinks = new Set(flagged.length
-    ? gitOk(root, ['ls-files', '-s', '-z', '--', ...literalPathspecs(flagged.map(line => line.slice(2)))], 'ls-files -s')
-      .split('\0').filter(entry => entry.startsWith('160000 ')).map(entry => entry.slice(entry.indexOf('\t') + 1))
-    : []);
-  for (const line of flagged) {
-    const path = line.slice(2);
-    if (gitlinks.has(path)) continue;
-    const abs = join(root, path);
-    const reason = /^[sS]/.test(line) ? 'skip_worktree' as const : 'assume_unchanged' as const;
-    const stat = (() => { try { return lstatSync(abs); } catch { return null; } })();
-    if (!stat && reason === 'skip_worktree') continue;
-    const hashed = !stat ? null : stat.isSymbolicLink()
-      ? git(root, ['hash-object', '--stdin'], { input: readlinkSync(abs) })
-      : git(root, ['hash-object', '--', path]);
-    // An entry git cannot hash (a missing required filter, an unreadable file, a directory now) counts as changed, so it is reported, never dropped.
-    const disk = hashed && (hashed.code === 0 ? hashed.stdout.trim() : undefined);
-    const committed = git(root, ['rev-parse', '--verify', '--quiet', `HEAD:${path}`]).stdout.trim() || null;
-    if (disk !== committed) changed.push({ path, reason });
-  }
-  return changed;
-}
-
-/**
- * GST-2116: the named paths whose bytes on disk HEAD still lacks once the commit step is done. `git add -A` stages
- * nothing and exits 0 for a modified entry flagged assume-unchanged or skip-worktree (`ls-files -v`: lower case, or S;
- * `commit --only` may still pick one up beside another path, so the check reads HEAD) and for a file inside an untracked
- * nested repository. A skip-worktree entry absent from disk is a sparse checkout, not a change, and a flagged gitlink
- * is left out (its commit lives in the nested repository, which hash-object cannot read). Ignored files under a named
- * directory are left out as git leaves them; a named ignored file is refused by `git add` itself.
- */
-function unstagedPaths(root: string, rel: string[], listed: string[], dirtyBefore: Map<string, string>, sha: string | null): SkippedPath[] {
-  const skipped = new Map(flaggedChanges(root, listed).map(s => [s.path, s.reason]));
-  for (const path of unindexedFiles(root, rel, listed)) if (!skipped.has(path)) skipped.set(path, 'not_staged');
-  // Only a named directory can hide an unstaged change from the two checks above (a nested repository inside it).
-  const dirs = rel.filter(path => { try { return lstatSync(join(root, path)).isDirectory(); } catch { return false; } });
-  // Status lists nothing under a directory that sits inside an untracked nested repository.
-  for (const path of dirs) {
-    const parents = path.split('/').slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join('/'));
-    if (!skipped.has(path) && parents.some(parent => existsSync(join(root, parent, '.git')))) skipped.set(path, 'not_staged');
-  }
-  // GST-2128: an entry that was clean before the add, or a tracked one this commit carried, is another writer's later change, not a skip.
-  const status = directoryStatus(root, dirs);
-  const carried = sha && status.size ? committedModes(root, sha) : new Map<string, string>();
-  for (const [path, xy] of status) {
-    if (xy[1] === ' ' || skipped.has(path) || !dirtyBefore.has(path)) continue;
-    if (xy !== '??' && carried.has(path) && carried.get(path) !== '160000') continue;
-    skipped.set(path, 'not_staged');
-  }
-  return [...skipped].map(([path, reason]) => ({ path, reason })).sort((a, b) => a.path.localeCompare(b.path));
-}
-
-/** The `git status` entries under the named paths that are directories, as path (a nested repository keeps its trailing /) to XY code. */
-function directoryStatus(root: string, rel: string[]): Map<string, string> {
-  const dirs = rel.filter(path => { try { return lstatSync(join(root, path)).isDirectory(); } catch { return false; } });
-  const status = dirs.length ? gitOk(root, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames', '--', ...literalPathspecs(dirs)], 'status') : '';
-  return new Map(status.split('\0').filter(Boolean).map(entry => [entry.slice(3), entry.slice(0, 2)]));
-}
-
-/** The paths commit `sha` changed, each with its new mode (160000 for a gitlink, 000000 for a removal). */
-function committedModes(root: string, sha: string): Map<string, string> {
-  const fields = gitOk(root, ['diff-tree', '--root', '-r', '--no-renames', '--no-commit-id', '-z', sha], 'diff-tree').split('\0');
-  const modes = new Map<string, string>();
-  for (let i = 0; i + 1 < fields.length; i += 2) if (fields[i]!.startsWith(':')) modes.set(fields[i + 1]!, fields[i]!.split(' ')[1]!);
-  return modes;
-}
-
-/** Named paths that are files on disk yet absent from the index (`listed`: `ls-files -v` after `git add -A`), as a file inside a nested repository is. */
-function unindexedFiles(root: string, rel: string[], listed: string[]): string[] {
-  const indexed = new Set(listed.map(line => line.slice(2)));
-  return rel.filter(path => {
-    if (indexed.has(path)) return false;
-    try { return !lstatSync(join(root, path)).isDirectory(); } catch { return false; }
-  });
-}
 
 /**
  * GST-2116: a run that left a named path uncommitted fails, after committing (and, on a classic checkout, pushing) the
  * rest, so a write is never reported as saved when it is not. In a managed canonical worktree a skipped page is the
  * owner's to save (`writer_coordinator_required`); anything else is `commit_paths_skipped`.
  */
-function skippedPathsError(root: string, skipped: SkippedPath[], result: CommitPushResult, managed?: ManagedFilesystemRoot, publish?: unknown): OperationError {
-  const list = `${skipped.slice(0, 20).map(s => `${s.path} (${s.reason})`).join(', ')}${skipped.length > 20 ? ', ...' : ''}`;
+function skippedPathsError(root: string, skipped: SkippedPath[], result: CommitPushResult, managed?: ManagedFilesystemRoot, publish?: unknown, dryRun = false): OperationError {
+  const list = `${skipped.slice(0, 20).map(s => `${s.path} (${s.reason}: ${s.why})`).join(', ')}${skipped.length > 20 ? ', ...' : ''}`;
   const pushed = !!result.committed && (result.outcome === 'pushed' || result.outcome === 'pushed_checkout_lagging');
   const done = result.committed
     ? `The other named paths were committed as ${result.committed.slice(0, 7)}${pushed ? ` and pushed to ${result.remote}/${result.branch}` : ', not pushed'}.`
     : 'Nothing was committed.';
   const failed = publish as { code?: string; message?: string; detail?: string } | undefined;
   const rest = `${done}${failed ? ` The push failed too (${failed.code ?? 'error'}): ${failed.message ?? String(publish)}` : ''}`;
-  const detail = JSON.stringify({ skipped, committed: result.committed, ...(pushed ? { pushed: result.sha } : {}), branch: result.branch,
+  const detail = JSON.stringify({ ...(dryRun ? { dry_run: true } : {}), skipped, committed: result.committed, ...(pushed ? { pushed: result.sha } : {}), branch: result.branch,
     ...(failed ? { publish: { code: failed.code ?? null, detail: failed.detail ?? null } } : {}) });
   const docs = 'docs/guides/shared-checkout-git.md#outcomes';
   const flagged = skipped.filter(s => s.reason !== 'not_staged');
@@ -547,14 +455,18 @@ function skippedPathsError(root: string, skipped: SkippedPath[], result: CommitP
   const flagNote = 'an assume-unchanged or skip-worktree flag; an editor, an indexer or a sparse checkout can leave one, and people also set skip-worktree on purpose to keep local edits out of commits, so clearing it commits those edits';
   const chain = (steps: string[][], last?: Action): Action | undefined => steps.reduceRight<Action | undefined>((then, argv) =>
     ({ argv, consent: [], actor: 'agent', requires_exclusive: false, why: 'Clears the flag so git sees the edit on disk; the file keeps its bytes.', ...(then ? { then } : {}) }), last);
-  const named = skipped.map(s => s.path);
-  const indexed = new Set(git(root, ['ls-files', '-z', '--', ...literalPathspecs(named)]).stdout.split('\0').filter(Boolean));
-  const atHead = new Set(git(root, ['ls-tree', '-z', '--name-only', 'HEAD', '--', ...literalPathspecs(named)]).stdout.split('\0').filter(Boolean));
-  const removals = skipped.filter(s => s.reason === 'not_staged' && atHead.has(s.path) && !indexed.has(s.path) && existsSync(join(root, s.path))).map(s => s.path);
+  const removals = skipped.filter(s => s.reason === 'staged_for_removal').map(s => s.path);
   if (removals.length && removals.length === skipped.length) {
-    return opError('commit_paths_skipped', `git did not commit ${skipped.length} named path(s) in ${root}: ${list}. They are staged for removal from Git (git rm --cached) while the files stay on disk, and commit-push does not commit that removal. ${rest}`,
-      `To stop tracking them and keep the files, run gbrain git commit-push --untrack -m <msg> -- ${removals.map(p => shellQuote([p])).join(' ')}; to keep them tracked, git -C ${shellQuote([root])} restore --staged -- ${removals.map(p => shellQuote([p])).join(' ')}.`,
-      { docs: 'docs/guides/shared-checkout-git.md#untrack', detail });
+    const quoted = removals.map(p => shellQuote([p])).join(' ');
+    return opError('commit_paths_skipped', 'git did not commit ' + skipped.length + ' named path(s) in ' + root + ': ' + list + '. They are staged for removal from Git (git rm --cached) while the files stay on disk, and commit-push does not commit that removal. ' + rest,
+      'To stop tracking them and keep the files, run gbrain git commit-push --untrack -m <msg> -- ' + quoted + '; to keep them tracked, git -C ' + shellQuote([root]) + ' restore --staged -- ' + quoted + '.',
+      { docs: 'docs/guides/shared-checkout-git.md#untrack', detail,
+        why: 'Something took these files out of the index while leaving them on disk; committing would either publish that removal or quietly add back what someone removed, and only the user knows which was meant.',
+        fix: { ask_user: true, consent: [], actor: 'user', requires_exclusive: false,
+          argv: ['git', '-C', root, 'restore', '--staged', '--', ...literalPathspecs(removals)],
+          why: 'Puts the files back in the index as HEAD has them, so the next commit-push commits their edits; the bytes on disk are untouched.',
+          user_message: 'Git has ' + removals.slice(0, 10).join(', ') + ' staged for removal while the files are still on disk, so they were not committed. Keep them in Git (git restore --staged), or stop tracking them and keep the files (gbrain git commit-push --untrack)?',
+          verify: { argv: ['git', '-C', root, 'status', '--porcelain', '--', ...literalPathspecs(removals)] } } });
   }
   const pages = managed ? skipped.filter(s => isSyncable(s.path)) : [];
   if (managed && pages.length) {
@@ -604,16 +516,23 @@ function scopeBases(root: string, opts: CommitPushOptions, rel: string[]): Map<s
  * What commitPaths refuses before anything is staged (and the dry run with it): a path outside the source root(s), a
  * `--base` blob HEAD no longer holds, and a file another writer already staged under a named directory (name it to claim it).
  */
-function admitPaths(root: string, rel: string[], roots: string[], bases?: ReadonlyMap<string, string>): void {
+function admitPaths(root: string, rel: string[], roots: string[], bases?: ReadonlyMap<string, string>, dryRun = false): void {
   const outside = rel.filter(p => !insideSourceRoots(p, roots));
   if (outside.length) throw outsideRootError(root, roots, outside, 'Refusing to commit');
+  assertNoUnmergedPaths(root, rel);
   for (const [path, base] of bases ?? []) {
     const head = git(root, ['rev-parse', '--verify', '-q', `HEAD:${path}`]).stdout.trim() || 'absent';
     if (head !== base) throw opError('commit_base_moved', `${path} changed at HEAD since the writer read it (base ${base}, HEAD ${head}).`,
       `Nothing was staged or committed. Read ${path} at HEAD again (git -C ${root} show HEAD:${path}), redo the change on it, and rerun with --base ${path}=${head}.`,
       { detail: JSON.stringify({ path, base, head }), docs: 'docs/guides/shared-checkout-git.md#base-check' });
   }
-  const swept = stagedPaths(root).filter(p => !rel.includes(p) && rel.some(spec => covers(spec, p)));
+  const swept = stagedPaths(root, rel).filter(p => !rel.includes(p) && rel.some(spec => covers(spec, p)));
+  const removed = new Set(stagedRemovals(root, swept));
+  if (swept.length && swept.every(p => removed.has(p))) {
+    const branch = git(root, ['symbolic-ref', '--quiet', '--short', 'HEAD']).stdout.trim();
+    throw skippedPathsError(root, swept.map(path => ({ path, reason: 'staged_for_removal' as const, why: STAGED_FOR_REMOVAL_WHY })),
+      { outcome: 'nothing_to_commit', sha: null, committed: null, branch, remote: '', paths: rel, integrated: 0, checkout: 'unchanged' }, undefined, undefined, dryRun);
+  }
   if (swept.length) {
     const list = `${swept.slice(0, 10).join(', ')}${swept.length > 10 ? ', ...' : ''}`;
     throw opError('commit_prestaged_paths', `${swept.length} file(s) under the named path(s) were already staged by another writer: ${list}.`,
@@ -663,7 +582,8 @@ function stagePaths(root: string, rel: string[], before: string[], flagged: stri
  * Stage and commit exactly `rel` (the caller holds the commit lock), after admitPaths. A commit git refuses leaves the
  * index as it found it. `skipped` lists the named paths git left out (GST-2116); the rest are still committed.
  */
-function commitPaths(root: string, rel: string[], message: string, scope: CommitScope): { sha: string | null; skipped: SkippedPath[] } {
+export function commitPaths(root: string, rel: string[], message: string, scope: CommitScope): { sha: string | null; skipped: SkippedPath[] } {
+  if (!scope.owned) assertNotOwnedPaths(rel, 'Refusing to commit');
   admitPaths(root, rel, scope.roots, scope.bases);
   const dirtyBefore = directoryStatus(root, rel);
   const before = indexEntries(root, rel);
@@ -673,6 +593,7 @@ function commitPaths(root: string, rel: string[], message: string, scope: Commit
   try {
     const sparse = stagePaths(root, rel, before, flagged);
     const paths = withRenamePartners(root, rel);
+    if (!scope.owned) assertNotOwnedPaths(gitOk(root, ['diff', '--cached', '--name-only', '--no-renames', '-z', '--', ...literalPathspecs(paths)], 'diff --cached').split('\0').filter(Boolean), 'Refusing to commit');
     const partners = paths.filter(p => !insideSourceRoots(p, scope.roots));
     if (partners.length) throw outsideRootError(root, scope.roots, partners, 'A staged rename would commit');
     // A file git did not index would fail `commit --only` for every path; it is left out here and reported as skipped.
@@ -703,63 +624,6 @@ function commitPaths(root: string, rel: string[], message: string, scope: Commit
   return { sha, skipped: unstagedPaths(root, landed.paths, landed.listed, dirtyBefore, sha) };
 }
 
-/** #7753: the files HEAD holds under each of `rel`; a named path HEAD holds nothing under is refused before anything changes. */
-function untrackTargets(root: string, rel: string[]): string[] {
-  const out = new Set<string>();
-  for (const path of rel) {
-    const held = git(root, ['ls-tree', '-r', '--name-only', '-z', 'HEAD', '--', ...literalPathspecs([path])]).stdout.split('\0').filter(Boolean);
-    if (!held.length) {
-      throw opError('commit_paths_invalid', `${path} is not tracked: the last commit holds no file there, so nothing was untracked.`,
-        'Name files or directories the branch\'s last commit holds (git ls-tree -r --name-only HEAD -- <path> lists them).', { detail: path });
-    }
-    for (const file of held) out.add(file);
-  }
-  const sparse = git(root, ['ls-files', '-v', '-z', '--', ...literalPathspecs([...out])]).stdout.split('\0').filter(entry => /^[sS] /.test(entry)).map(entry => entry.slice(2));
-  if (sparse.length) {
-    const list = `${sparse.slice(0, 10).join(', ')}${sparse.length > 10 ? ', ...' : ''}`;
-    throw opError('commit_paths_invalid', `${sparse.length} file(s) to untrack are marked skip-worktree, so git rm --cached would refuse them: ${list}. Nothing was untracked.`,
-      `They sit outside of your sparse-checkout definition (or carry the skip-worktree bit). Widen the sparse checkout (git sparse-checkout add <dir>) or clear the bit (git update-index --no-skip-worktree -- <path>), then rerun.`,
-      { detail: JSON.stringify({ paths: sparse }) });
-  }
-  return [...out];
-}
-
-/**
- * GST-2519: the files an untrack in a managed canonical worktree would remove, each under a storage.db_only dir that
- * gbrain.yml at HEAD declares (the database row is canonical there, so sync keeps the page when its file leaves Git)
- * and ignored by .gitignore (so no later commit adds it back). Anything else refuses `untrack_not_db_only` before the
- * index is touched: untracking any other page file would delete that page at the next sync.
- */
-export function untrackAdmitted(root: string, rel: string[], managed: ManagedFilesystemRoot): string[] {
-  const files = untrackTargets(root, rel);
-  const base = relative(root, managed.root).split(sep).join('/');
-  const prefix = base && !base.startsWith('..') ? `${base}/` : '';
-  const yml = git(root, ['show', `HEAD:${prefix}gbrain.yml`]);
-  let disk: string | null = null;
-  try { disk = readFileSync(join(managed.root, 'gbrain.yml'), 'utf8'); } catch { disk = null; }
-  const config = (text: string | null, label: string): StorageConfig | null => {
-    if (text === null) return null;
-    try {
-      const parsed = storageConfigFromYaml(text, label);
-      return parsed && !unresolvedDbOnlyIn(text, parsed) ? parsed : null;
-    } catch { return null; }
-  };
-  const committed = config(yml.code === 0 ? yml.stdout : null, `HEAD:${prefix}gbrain.yml`), onDisk = config(disk, join(managed.root, 'gbrain.yml'));
-  const ignored = new Set(git(root, ['check-ignore', '--no-index', '-z', '--stdin'], { input: files.map(f => `${f}\0`).join('') }).stdout.split('\0').filter(Boolean));
-  const refused = files.filter(file => {
-    if (!file.startsWith(prefix) || !ignored.has(file)) return true;
-    const slug = resolveSlugForPath(file.slice(prefix.length));
-    return !isDeclaredDbOnlySlug(slug, committed) || !isDeclaredDbOnlySlug(slug, onDisk);
-  });
-  if (refused.length) {
-    const list = `${refused.slice(0, 10).join(', ')}${refused.length > 10 ? ', ...' : ''}`;
-    throw opError('untrack_not_db_only', `${root} is the managed canonical worktree${managed.sourceId ? ` of source ${managed.sourceId}` : ''}, and ${refused.length} file(s) to untrack are not under a storage.db_only dir that gbrain.yml declares both at HEAD and on disk (matched by page slug, as sync matches it), or .gitignore does not ignore them: ${list}. Nothing was untracked.`,
-      `Declare the folder first: add it under storage.db_only in gbrain.yml and its <dir>/ line to .gitignore, commit both (gbrain git commit-push -m <msg> -- gbrain.yml .gitignore), then rerun the untrack.`,
-      { detail: JSON.stringify({ paths: refused }), docs: 'docs/guides/shared-checkout-git.md#untrack' });
-  }
-  return files;
-}
-
 /** The source roots a dry run checks paths against; a managed canonical worktree refuses --allow-outside-source-root as its real run does. */
 function previewRoots(root: string, allowOutsideSourceRoot?: boolean): { managed: ManagedFilesystemRoot | null; roots: string[] } {
   const managed = managedFilesystemRootFor(root);
@@ -777,8 +641,8 @@ function previewRoots(root: string, allowOutsideSourceRoot?: boolean): { managed
  * worktree as they were (git may add loose objects for the staged files); each refusal carries the real run's code and text.
  */
 export function previewPaths(root: string, rel: string[], opts: { allowOutsideSourceRoot?: boolean; bases?: Map<string, string>; cwd?: string } = {}): void {
-  const { roots } = previewRoots(root, opts.allowOutsideSourceRoot);
-  admitPaths(root, rel, roots, scopeBases(root, { repo: root, bases: opts.bases, cwd: opts.cwd }, rel));
+  const { managed, roots } = previewRoots(root, opts.allowOutsideSourceRoot);
+  admitPaths(root, rel, roots, scopeBases(root, { repo: root, bases: opts.bases, cwd: opts.cwd }, rel), true);
   const dir = mkdtempSync(join(tmpdir(), 'gbrain-preview-'));
   try {
     const index = join(dir, 'index');
@@ -788,6 +652,10 @@ export function previewPaths(root: string, rel: string[], opts: { allowOutsideSo
     stagePaths(root, rel, indexEntries(root, rel), flaggedEntries(root, rel), env, true);
     const partners = withRenamePartners(root, rel, env).filter(p => !insideSourceRoots(p, roots));
     if (partners.length) throw outsideRootError(root, roots, partners, 'A staged rename would commit');
+    const listed = gitOk(root, ['ls-files', '-v', '-z', '--', ...literalPathspecs(rel)], 'ls-files -v', { env }).split('\0').filter(Boolean);
+    const skipped = unstagedPaths(root, rel, listed, new Map(), null);
+    const branch = git(root, ['symbolic-ref', '--quiet', '--short', 'HEAD']).stdout.trim();
+    if (skipped.length) throw skippedPathsError(root, skipped, { outcome: 'nothing_to_commit', sha: null, committed: null, branch, remote: '', paths: rel, integrated: 0, checkout: 'unchanged' }, managed ?? undefined, undefined, true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -797,11 +665,11 @@ export function previewPaths(root: string, rel: string[], opts: { allowOutsideSo
  * `--dry-run --untrack`: the real run's path checks (source roots, the files HEAD holds, and in a managed canonical
  * worktree the storage.db_only admission) with no lock taken and nothing written; each refusal is the real run's.
  */
-export function previewUntrack(root: string, rel: string[], opts: { allowOutsideSourceRoot?: boolean } = {}): string[] {
+export function previewUntrack(root: string, rel: string[], opts: { allowOutsideSourceRoot?: boolean; untrackPages?: UntrackPageVerdict } = {}): string[] {
   const { managed, roots } = previewRoots(root, opts.allowOutsideSourceRoot);
   const outside = rel.filter(p => !insideSourceRoots(p, roots));
   if (outside.length) throw outsideRootError(root, roots, outside, 'Refusing to commit');
-  return managed ? untrackAdmitted(root, rel, managed) : untrackTargets(root, rel);
+  return managed ? untrackAdmitted(root, rel, managed, opts.untrackPages) : untrackTargets(root, rel);
 }
 
 /**
@@ -812,7 +680,7 @@ export function previewUntrack(root: string, rel: string[], opts: { allowOutside
  * published, and the index is restored.
  */
 function untrackPaths(root: string, rel: string[], message: string, scope: CommitScope, before: string[], flagged: string[]): string {
-  const removed = scope.untrack === 'any' || !scope.untrack ? untrackTargets(root, rel) : untrackAdmitted(root, rel, scope.untrack.dbOnly);
+  const removed = scope.untrack === 'any' || !scope.untrack ? untrackTargets(root, rel) : untrackAdmitted(root, rel, scope.untrack.dbOnly, scope.untrack.pages);
   const parent = gitOk(root, ['rev-parse', 'HEAD'], 'rev-parse HEAD');
   const rm = withIndexRetry(root, ['rm', '--cached', '-r', '-q', '--ignore-unmatch', '--', ...literalPathspecs(rel)], 'git rm --cached');
   if (rm.code !== 0) {
@@ -855,7 +723,7 @@ function untrackPaths(root: string, rel: string[], message: string, scope: Commi
 
 export interface PendingWriteThrough { path: string; since: string }
 
-const PENDING_NOTED = new Set(['commit_lock_busy', 'git_index_locked', 'git_index_stale', 'git_unavailable', 'git_operation_in_progress']);
+const PENDING_NOTED = new Set(['commit_lock_busy', 'git_index_locked', 'git_index_stale', 'git_unavailable', 'git_command_stopped', 'git_operation_in_progress', 'commit_paths_unmerged']);
 
 function readPendingFile(file: string, into: Map<string, string>): void {
   let text: string;
@@ -953,14 +821,14 @@ export function commitPathsLocked(repo: string, rel: string[], message: string, 
   assertNoOperationInProgress(root);
   const paths = scopePaths(root, rel, root);
   const own = relative(realpathSync(root), realpathSync(repo)).split('\\').join('/');
-  const roots = [own.startsWith('..') ? '' : own];
+  const roots = [relativeEscapesRoot(own) ? '' : own];
   let lock: CommitLock;
   try { lock = acquireCommitLock(root, opts.lockWaitMs); } catch (e) {
     if (PENDING_NOTED.has((e as { code?: string }).code ?? '')) notePending(root, paths);
     throw e;
   }
   try {
-    const pending = [...dirtyPaths(root, readPendingWriteThrough(root).map(e => e.path).filter(p => !paths.includes(p) && insideSourceRoots(p, roots)))];
+    const pending = withoutUnmergedPaths(root, [...dirtyPaths(root, readPendingWriteThrough(root).map(e => e.path).filter(p => !paths.includes(p) && insideSourceRoots(p, roots)))]);
     const scope = { roots, lockPath: lock.lockPath, markHeld: false };
     let commit: ReturnType<typeof commitPaths>;
     try {
@@ -1198,13 +1066,13 @@ function conflictError(ctx: Ctx, ours: string, theirs: string, merged: MergeTree
   const compare = `Compare the two versions (this machine's: git show ${local}:<path>; the remote's: git show ${remote}:<path>)`;
   const fix = merged.structural.length
     ? `${preface}The local commit ${local} stays local and the checkout is unchanged. ${merged.structural.map(shellWord).join(', ')} ${merged.structural.length === 1 ? 'is' : 'are'} a file/directory or rename conflict that a per-file choice cannot resolve. ${compare}, then move or remove the local path in a new commit (gbrain git commit-push -m "<msg>" -- <paths>) and rerun gbrain git commit-push --push-only. See docs/guides/shared-checkout-git.md#conflicts.`
-    : `${preface}The local commit ${local} stays local and the checkout is unchanged. ${compare}, then run gbrain git commit-push --push-only${ctx.keepCheckout ? ' --keep-checkout' : ''}${ctx.scanSecrets ? ' --scan-secrets' : ''} --expect-remote ${remote} ${paths.map(p => `--resolve ${shellWord(p)}=ours|theirs`).join(' ')} (ours = this machine's version, theirs = the remote's, or =file:<path> with a merged copy). Until then every push from this checkout reports this conflict. See docs/guides/shared-checkout-git.md#conflicts.`;
+    : `${preface}The local commit ${local} stays local and the checkout is unchanged. ${compare}, then run gbrain git commit-push --push-only${ctx.keepCheckout ? ' --keep-checkout' : ''} --scan-secrets --expect-remote ${remote} ${paths.map(p => `--resolve ${shellWord(p)}=ours|theirs`).join(' ')} (ours = this machine's version, theirs = the remote's, or =file:<path> with a merged copy). Until then every push from this checkout reports this conflict. See docs/guides/shared-checkout-git.md#conflicts.`;
   return opError('integrate_conflict', `Local and remote commits both changed ${paths.length} file(s) on ${ctx.branch}; nothing was merged.`, fix,
     { detail: JSON.stringify({ local: ours, remote: theirs, paths, structural: merged.structural, ...(merged.superseded?.length ? { superseded: merged.superseded } : {}) }),
       fix: { ask_user: true, consent: [], actor: 'user', requires_exclusive: false,
         why: 'Choosing which version of a file wins discards the other side; ask the user before resolving.',
         user_message: `Both this machine and the remote changed ${paths.join(', ')}. Which version should win, or should they be merged by hand?`,
-        ...(merged.structural.length ? {} : { argv: ['gbrain', 'git', 'commit-push', '--push-only', ...(ctx.keepCheckout ? ['--keep-checkout'] : []), ...(ctx.scanSecrets ? ['--scan-secrets'] : []), '--path', ctx.root, '--expect-remote', theirs, ...paths.flatMap(p => ['--resolve', `${p}=<ours|theirs>`])] }),
+        ...(merged.structural.length ? {} : { argv: ['gbrain', 'git', 'commit-push', '--push-only', ...(ctx.keepCheckout ? ['--keep-checkout'] : []), '--scan-secrets', '--path', ctx.root, '--expect-remote', theirs, ...paths.flatMap(p => ['--resolve', `${p}=<ours|theirs>`])] }),
         docs: 'docs/guides/shared-checkout-git.md#conflicts' } });
 }
 
@@ -1241,12 +1109,12 @@ function remoteContains(ctx: Ctx, sha: string): boolean {
   if (urls.length === 0) return false;
   for (const url of urls) {
     if (git(ctx.root, ['ls-remote', '--get-url', '--', url]).stdout.trim() !== url) return false;
-    const listed = git(ctx.root, [...transportFlags(), 'ls-remote', '--exit-code', '--', url, branchRef], { auth: true, timeoutMs: 60_000 });
+    const listed = git(ctx.root, [...transportFlags(), 'ls-remote', '--exit-code', '--', url, branchRef], { auth: true, timeoutMs: 60_000, returnStopped: true });
     if (listed.code !== 0) return false;
     const tip = listed.stdout.split(/\s/)[0];
     if (!/^[0-9a-f]{40,64}$/.test(tip)) return false;
     if (git(ctx.root, ['cat-file', '-e', `${tip}^{commit}`]).code !== 0) {
-      const got = git(ctx.root, [...transportFlags(), 'fetch', '--quiet', ...fetchFlags(ctx.root), ...GIT_SSRF_SUBCOMMAND_FLAGS, '--', url, tip], { auth: true, timeoutMs: 120_000 });
+      const got = git(ctx.root, [...transportFlags(), 'fetch', '--quiet', ...fetchFlags(ctx.root), ...GIT_SSRF_SUBCOMMAND_FLAGS, '--', url, tip], { auth: true, timeoutMs: 120_000, returnStopped: true });
       if (got.code !== 0) return false;
     }
     if (!isAncestor(ctx.root, sha, tip)) return false;
@@ -1264,12 +1132,12 @@ function pushBase(ctx: Ctx, fetched: string, candidate: string): string {
   const tips = new Set<string>();
   for (const url of urls) {
     if (git(ctx.root, ['ls-remote', '--get-url', '--', url]).stdout.trim() !== url) throw refuse(`push URL ${url} names another remote`);
-    const listed = git(ctx.root, [...transportFlags(), 'ls-remote', '--exit-code', '--', url, ctx.mergeRef], { auth: true, timeoutMs: 60_000 });
+    const listed = git(ctx.root, [...transportFlags(), 'ls-remote', '--exit-code', '--', url, ctx.mergeRef], { auth: true, timeoutMs: 60_000, returnStopped: true });
     if (listed.code === 2) { tips.add(''); continue; }
     const tip = listed.code === 0 ? listed.stdout.split(/\s/)[0] ?? '' : '';
     if (!/^[0-9a-f]{40,64}$/.test(tip)) throw refuse(`push URL ${url} could not be read`);
     if (git(ctx.root, ['cat-file', '-e', `${tip}^{commit}`]).code !== 0
-      && git(ctx.root, [...transportFlags(), 'fetch', '--quiet', ...fetchFlags(ctx.root), ...GIT_SSRF_SUBCOMMAND_FLAGS, '--', url, tip], { auth: true, timeoutMs: 120_000 }).code !== 0) {
+      && git(ctx.root, [...transportFlags(), 'fetch', '--quiet', ...fetchFlags(ctx.root), ...GIT_SSRF_SUBCOMMAND_FLAGS, '--', url, tip], { auth: true, timeoutMs: 120_000, returnStopped: true }).code !== 0) {
       throw refuse(`the commit push URL ${url} holds could not be fetched`);
     }
     tips.add(tip);
@@ -1319,17 +1187,21 @@ export function readQuarantine(repo: string): QuarantineEntry[] {
  * When the remote already holds the candidate, the published tip (which may be
  * a merge built over it earlier) is returned so a lagging checkout catches up.
  */
-function publish(ctx: Ctx, start: string, resolutions: Map<string, Resolution> | undefined, expectRemote: string | undefined, cwd: string, scanSecrets = false): Published {
+function publish(ctx: Ctx, start: string, resolutions: Map<string, Resolution> | undefined, expectRemote: string | undefined, cwd: string): Published {
   const bound = expectRemote && !resolutions?.size ? gitOk(ctx.root, ['rev-parse', '--verify', `${expectRemote}^{commit}`], 'rev-parse --expect-remote') : undefined;
-  // #8896: a scanned publish scans <base>..<candidate> before every push and leases the push on that base, so a remote that
-  // moved or was rewound since the tracking ref was fetched (a stale ref hides commits from the scan) is fetched and scanned again.
-  let scannedBase = scanSecrets ? pushBase(ctx, git(ctx.root, ['rev-parse', '--verify', '--quiet', ctx.trackingRef]).stdout.trim(), start) : '';
+  // #8896: every publish (GST-2650: the derived write-through and a handed-off request too) scans <base>..<candidate> before
+  // every push and leases the push on that base, so a remote that moved or was rewound since the tracking ref was fetched (a
+  // stale ref hides commits from the scan) is fetched and scanned again; a missing tracking ref is fetched first, so the scan
+  // covers what the remote lacks, never its whole history.
+  let scannedBase = pushBase(ctx, git(ctx.root, ['rev-parse', '--verify', '--quiet', ctx.trackingRef]).stdout.trim() || (fetchTracking(ctx) ?? ''), start);
   let candidate = start;
   let integrated = 0;
   let lastError = '';
   let stalled = 0;
   let quarantined: QuarantineEntry | undefined;
   const superseded = new Set<string>();
+  let clean = new Set<string>(), allow = '';
+  const cleanUnderAllowlist = () => { const now = loadWorkspaceAllowlist(ctx.root).join('\n'); if (now !== allow) [clean, allow] = [new Set(), now]; return clean; };
   const notes = () => ({ ...(quarantined ? { quarantined } : {}), ...(superseded.size ? { superseded: [...superseded] } : {}) });
   const onRemote = (): Published => {
     const tip = fetchTracking(ctx);
@@ -1339,16 +1211,18 @@ function publish(ctx: Ctx, start: string, resolutions: Map<string, Resolution> |
     if (attempt) Atomics.wait(sleeper, 0, 0, Math.min(2000, 50 * 2 ** attempt) + Math.floor(Math.random() * 100));
     let remoteTip = bound && !isAncestor(ctx.root, bound, candidate) ? bound : null;
     if (!remoteTip) {
-      const lease = bound ?? (scanSecrets ? scannedBase : undefined);
-      if (scanSecrets) assertNoSecretsInRange({ ...ctx, trackingRef: lease! }, candidate);
+      const lease = bound ?? scannedBase;
+      assertNoSecretsInRange({ ...ctx, trackingRef: lease }, candidate, cleanUnderAllowlist());
       const push = lease && !isAncestor(ctx.root, lease, candidate) ? null
-        : remoteGit(ctx.root, 'push', ['--no-follow-tags', '--recurse-submodules=no', ...(ctx.keepCheckout ? ['--no-verify'] : []), ...(lease !== undefined ? [`--force-with-lease=${ctx.mergeRef}:${lease}`] : []), '--', ctx.remote, `${candidate}:${ctx.mergeRef}`]);
+        : remoteGit(ctx.root, 'push', ['--no-follow-tags', '--recurse-submodules=no', ...(ctx.keepCheckout ? ['--no-verify'] : []), `--force-with-lease=${ctx.mergeRef}:${lease}`, '--', ctx.remote, `${candidate}:${ctx.mergeRef}`]);
       if (push?.code === 0) return { sha: candidate, integrated, confirmed: 'push', ...notes() };
       if (push) lastError = push.stderr.trim();
       if (remoteContains(ctx, candidate)) return onRemote();
+      const refused = push ? credentialRefusal(push.stderr) : null;
+      if (refused) throw pushCredentialRefusedError(ctx.root, ctx.remote, ctx.mergeRef.replace(/^refs\/heads\//, ''), refused, candidate);
       remoteTip = fetchTracking(ctx);
       if (!remoteTip) break;
-      if (scanSecrets) scannedBase = pushBase(ctx, remoteTip, candidate);
+      scannedBase = pushBase(ctx, remoteTip, candidate);
       if (bound && remoteTip !== bound) {
         throw opError('push_unconfirmed', `The remote moved to ${remoteTip.slice(0, 12)} after --expect-remote ${bound.slice(0, 12)} was checked, so nothing was pushed: publishing now could merge back commits a rewrite removed.`,
           'Check the remote history first (gbrain sources refresh checks it for a force-push), then rerun.', { detail: candidate, retryable: true });
@@ -1358,7 +1232,7 @@ function publish(ctx: Ctx, start: string, resolutions: Map<string, Resolution> |
         continue;
       }
     }
-    if (scanSecrets) assertNoSecretsInRange({ ...ctx, trackingRef: remoteTip }, candidate);
+    assertNoSecretsInRange({ ...ctx, trackingRef: remoteTip }, candidate, cleanUnderAllowlist());
     const raw = integrate(ctx.root, candidate, remoteTip);
     const kept = supersededPaths(ctx.root, candidate, remoteTip, raw, resolutions);
     const merged = kept.length
@@ -1386,7 +1260,7 @@ function publish(ctx: Ctx, start: string, resolutions: Map<string, Resolution> |
   }
   if (remoteContains(ctx, candidate)) return onRemote();
   throw opError('push_unconfirmed', `The commit is durable locally but no push to ${ctx.remote}/${ctx.mergeRef.replace(/^refs\/heads\//, '')} was confirmed.`,
-    `git push failed (network, credentials, branch protection, or a remote that kept moving): ${lastError.slice(0, 500) || 'no detail'}. Rerun gbrain git commit-push --push-only${ctx.keepCheckout ? ' --keep-checkout' : ''}${ctx.scanSecrets ? ' --scan-secrets' : ''} once the remote is reachable; never git pull --rebase in this checkout.`,
+    `git push failed (network, credentials, branch protection, or a remote that kept moving): ${lastError.slice(0, 500) || 'no detail'}. Rerun gbrain git commit-push --push-only${ctx.keepCheckout ? ' --keep-checkout' : ''} --scan-secrets once the remote is reachable; never git pull --rebase in this checkout.`,
     { detail: candidate, retryable: true });
 }
 
@@ -1419,17 +1293,25 @@ function assertLocalCommitsInsideRoots(ctx: Ctx, target: string, roots: string[]
     `A commit made without gbrain git commit-push (for example a cron's git add plus git commit) can carry files other writers had staged. Show the user git show --stat ${offending[0].sha.slice(0, 12)}; if they want it published as is, rerun with --allow-outside-source-root. See docs/guides/shared-checkout-git.md#source-roots.`,
     { detail: JSON.stringify({ roots, commits: offending }),
       fix: { ask_user: true, consent: [], actor: 'user', requires_exclusive: false,
-        argv: ['gbrain', 'git', 'commit-push', '--push-only', ...(ctx.keepCheckout ? ['--keep-checkout'] : []), ...(ctx.scanSecrets ? ['--scan-secrets'] : []), '--allow-outside-source-root', '--path', ctx.root],
+        argv: ['gbrain', 'git', 'commit-push', '--push-only', ...(ctx.keepCheckout ? ['--keep-checkout'] : []), '--scan-secrets', '--allow-outside-source-root', '--path', ctx.root],
         why: 'These commits change files that are not the brain\'s; publishing them can overwrite other projects\' or writers\' work on the remote.',
         user_message: `Local commit(s) ${shas} change files outside the brain's folder (${files.slice(0, 5).join(', ')}${files.length > 5 ? ', ...' : ''}). Publish them anyway?`,
         docs: 'docs/guides/shared-checkout-git.md#source-roots' } });
 }
 
-/** The automatic-publish secret gate: scan what the commits in trackingRef..target add (publish passes the base it leases its push on, under its lock). */
-function assertNoSecretsInRange(ctx: Ctx, target: string): void {
-  const refusal = rangeSecretRefusal(ctx.root, ctx.trackingRef, target, scanRange(ctx.root, ctx.trackingRef, target, ctx.scanTimeoutMs, ctx.scanProgress), {
+/**
+ * The automatic-publish secret gate: scan what the commits in trackingRef..target add (publish passes the base it leases its
+ * push on, under its lock). `clean` holds the commits this publish already scanned clean under the current .gbrain-scan-allow
+ * (publish empties it when that file changes), so a publish that fetches and merges a moved remote reads each local commit
+ * once, not once per attempt (each scan has the whole budget).
+ */
+function assertNoSecretsInRange(ctx: Ctx, target: string, clean?: Set<string>): void {
+  const listed = new Set<string>();
+  const timeoutMs = ctx.deadline ? Math.max(ctx.deadline - Date.now(), 1) : ctx.scanTimeoutMs;
+  const refusal = rangeSecretRefusal(ctx.root, ctx.trackingRef, target, scanRange(ctx.root, ctx.trackingRef, target, timeoutMs, ctx.scanProgress, { skip: clean, listed }), {
     timeoutMs: ctx.scanTimeoutMs, retryArgv: ['gbrain', 'git', 'commit-push', '--push-only', ...(ctx.keepCheckout ? ['--keep-checkout'] : []), '--branch', ctx.mergeRef.replace(/^refs\/heads\//, ''), '--path', ctx.root] });
   if (refusal) throw refusal;
+  for (const commit of listed) clean?.add(commit);
 }
 
 /** Advance the shared checkout (caller holds the commit lock) with a real compare-and-swap: fast-forward only, hooks off, never autostash. */
@@ -1481,6 +1363,24 @@ export function readIntegrateConflict(repo: string): IntegrateConflictState | nu
   }
 }
 
+/** GST-2961: the push refusal for the credential git used, recorded for this checkout until a push lands (by any route: when the remote pushes to the one URL it fetches from, a refused commit already on the remote-tracking ref is past), if any. */
+export function readCredentialRefusal(repo: string): CredentialRefusalState | null {
+  try {
+    const root = checkoutRoot(repo);
+    const state = readCredentialRefusalFile(absGitPath(root, CREDENTIAL_STATE_NAME));
+    const pushesWhereItFetches = () => {
+      const push = git(root, ['remote', 'get-url', '--push', '--all', '--', state!.remote]);
+      const fetch = git(root, ['remote', 'get-url', '--', state!.remote]);
+      const urls = push.stdout.trim().split('\n');
+      return push.code === 0 && fetch.code === 0 && urls.length === 1 && urls[0] === fetch.stdout.trim();
+    };
+    if (state?.commit && state.remote && state.branch && pushesWhereItFetches() && isAncestor(root, state.commit, `refs/remotes/${state.remote}/${state.branch}`)) return null;
+    return state;
+  } catch {
+    return null;
+  }
+}
+
 function recordConflict(root: string, branch: string, e: unknown): void {
   try {
     const d = JSON.parse(String((e as { detail?: string }).detail ?? '{}'));
@@ -1489,6 +1389,15 @@ function recordConflict(root: string, branch: string, e: unknown): void {
 }
 
 // ── Public entry points ─────────────────────────────────────────────────────
+
+/** The process holding the publish lock, as its holder recorded itself (pid, since, and its mode as a fixed label, never a message or path); a redacting publish, an older gbrain or the shell helper records nothing. */
+function publishHolder(path: string): string {
+  try {
+    const h = JSON.parse(readFileSync(path, 'utf8')) as { pid?: number; since?: string; command?: string };
+    if (h.pid && h.pid !== process.pid && isPidAlive(h.pid)) return `pid ${h.pid}, ${h.command ?? 'gbrain'}, since ${h.since ?? 'an unknown time'}`;
+  } catch { /* no record */ }
+  return 'a process that did not record itself: a redacting publish, an older gbrain or scripts/brain-commit-push.sh';
+}
 
 function defaultPublishWaitMs(): number {
   const raw = process.env.GBRAIN_PUBLISH_LOCK_WAIT_SECONDS ?? process.env.GBRAIN_PUSH_LOCK_WAIT_SECONDS;
@@ -1551,7 +1460,7 @@ function commitPathsOnly(root: string, opts: CommitPushOptions, where: string, r
   try {
     assertNoOperationInProgress(root);
     commit = commitPaths(root, rel, opts.message.trim(), { roots, lockPath: lock.lockPath, markHeld: true, bases: scopeBases(root, opts, rel),
-      ...(opts.untrack ? { untrack: managed ? { dbOnly: managed } : 'any' as const } : {}) });
+      ...(opts.untrack ? { untrack: managed ? { dbOnly: managed, pages: opts.untrackPages } : 'any' as const } : {}) });
   } finally {
     lock.release();
   }
@@ -1577,7 +1486,7 @@ export function commitAndPush(opts: CommitPushOptions): CommitPushResult {
     throw opError('commit_paths_invalid', 'A commit message is required.', 'Pass -m "<message>".');
   }
   const upstream = resolveCtx(root);
-  const ctx = { ...withBranch(upstream, opts.branch), ...(opts.keepCheckout ? { keepCheckout: true } : {}), ...(opts.scanSecrets ? { scanSecrets: true } : {}),
+  const ctx: Ctx = { ...withBranch(upstream, opts.branch), ...(opts.keepCheckout ? { keepCheckout: true } : {}),
     ...(opts.scanTimeoutMs ? { scanTimeoutMs: opts.scanTimeoutMs } : {}), ...(opts.scanProgress ? { scanProgress: opts.scanProgress } : {}) };
   const elsewhere = ctx.mergeRef !== upstream.mergeRef;
   assertNoOperationInProgress(root);
@@ -1589,7 +1498,7 @@ export function commitAndPush(opts: CommitPushOptions): CommitPushResult {
     try {
       assertNoOperationInProgress(root);
       if (rel.length) ({ sha: committed, skipped } = commitPaths(root, rel, opts.message!.trim(), { roots: opts.allowOutsideSourceRoot ? [''] : roots, lockPath: lock.lockPath, markHeld: true, bases: scopeBases(root, opts, rel),
-        ...(opts.untrack ? { untrack: managed ? { dbOnly: managed } : 'any' as const } : {}) }));
+        ...(opts.untrack ? { untrack: managed ? { dbOnly: managed, pages: opts.untrackPages } : 'any' as const } : {}) }));
       settlePending(root);
     } finally {
       lock.release();
@@ -1600,10 +1509,18 @@ export function commitAndPush(opts: CommitPushOptions): CommitPushResult {
   const publishLockPath = absGitPath(root, PUBLISH_LOCK_NAME);
   const requestPath = absGitPath(root, PUBLISH_REQUEST_NAME);
   const waitMs = unattended ? 0 : opts.publishWaitMs ?? defaultPublishWaitMs();
-  let pub = acquireNativeLockSync(publishLockPath, { timeoutMs: waitMs });
+  const holderPath = absGitPath(root, PUBLISH_HOLDER_NAME);
+  const claim = (timeoutMs: number) => {
+    const handle = acquireNativeLockSync(publishLockPath, { timeoutMs });
+    if (!handle) return null;
+    const command = `gbrain git commit-push${opts.pushOnly ? ' --push-only' : ''}${opts.keepCheckout ? ' --keep-checkout' : ''}${opts.pending ? ' --pending' : ''}`;
+    try { writeFileSync(holderPath, JSON.stringify({ pid: process.pid, since: new Date().toISOString(), command })); } catch { /* the record is best effort; the lock is what excludes */ }
+    return { release: () => { try { rmSync(holderPath, { force: true }); } catch { /* best effort */ } finally { handle.release(); } } };
+  };
+  let pub = claim(waitMs);
   if (!pub) {
     writeFileSync(requestPath, `${process.pid}\n`);
-    pub = acquireNativeLockSync(publishLockPath, { timeoutMs: 0 });
+    pub = claim(0);
   }
   const unpublished: CommitPushResult = { outcome: 'committed_local', sha: null, committed, branch: ctx.branch, remote: ctx.remote, paths: rel, integrated: 0, checkout: 'unchanged' };
   if (!pub) {
@@ -1612,26 +1529,45 @@ export function commitAndPush(opts: CommitPushOptions): CommitPushResult {
       if (skipped.length) throw skippedPathsError(root, skipped, deferred);
       return deferred;
     }
-    const busy = opError('push_unconfirmed', `${committed ? 'The commit is durable locally, but another' : 'Another'} publish held this checkout's push lock for ${Math.round(waitMs / 1000)}s.`,
-      `The running publish was asked to push HEAD too once it finishes. Rerun gbrain git commit-push --push-only${ctx.keepCheckout ? ' --keep-checkout' : ''}${ctx.scanSecrets ? ' --scan-secrets' : ''} to confirm; never git pull --rebase in this checkout.`,
-      { detail: committed ?? '', retryable: true });
+    const busy = opError('push_unconfirmed', `${committed ? 'The commit is durable locally, but another' : 'Another'} publish holds this checkout's push lock (${publishHolder(holderPath)}); ${waitMs ? `this one waited ${Math.round(waitMs / 1000)} s for it` : 'this one does not wait for it'}, so nothing was pushed.`,
+      `The running publish was asked to push HEAD too once it finishes. Rerun gbrain git commit-push --push-only${ctx.keepCheckout ? ' --keep-checkout' : ''} --scan-secrets to confirm; never git pull --rebase in this checkout.`,
+      { detail: committed ?? '', retryable: true, reason: 'publish_lock_busy' });
     if (skipped.length) throw skippedPathsError(root, skipped, unpublished, undefined, busy);
     throw busy;
   }
 
+  let redaction: RedactOutcome | undefined;
   const cycle = (onlyWhenClean: boolean, start: string | null, resolutions?: Map<string, Resolution>, expectRemote?: string) => {
     const requested = existsSync(requestPath);
     rmSync(requestPath, { force: true });
+    ctx.deadline = Date.now() + (opts.scanTimeoutMs ?? DEFAULT_SCAN_TIMEOUT_MS);
     try {
-      const head = gitOk(root, ['rev-parse', 'HEAD'], 'rev-parse HEAD');
-      const target = start && !isAncestor(root, start, head) ? start : head;
+      let head = gitOk(root, ['rev-parse', 'HEAD'], 'rev-parse HEAD');
+      const fromHead = !(start && !isAncestor(root, start, head));
+      let target = fromHead ? pushableHead(root, head) : start!;
       if (!opts.allowOutsideSourceRoot) assertLocalCommitsInsideRoots(ctx, target, roots);
-      const published = publish(ctx, target, resolutions, expectRemote, cwd, opts.scanSecrets);
+      let published: Published;
+      try {
+        published = publish(ctx, target, resolutions, expectRemote, cwd);
+      } catch (e) {
+        // GST-2988: with secrets.on_push redact (the default), the checked-out branch's unpushed commits are rebuilt with store markers and published.
+        if ((e as { code?: string }).code !== 'publish_secret_found' || !fromHead || elsewhere || onPushMode() !== 'redact') throw e;
+        const base = git(root, ['rev-parse', '--verify', '--quiet', ctx.trackingRef]).stdout.trim();
+        const outcome = redactUnpushed(root, { base, sealer: spoolSealer(root, null), publishLockHeld: true, lockWaitMs: opts.lockWaitMs, deadline: ctx.deadline, ...(opts.scanTimeoutMs ? { budgetMs: opts.scanTimeoutMs } : {}) });
+        if (!outcome || !('redacted' in outcome)) throw e;
+        redaction = outcome;
+        head = outcome.new_head;
+        target = outcome.push_target;
+        if (!opts.allowOutsideSourceRoot) assertLocalCommitsInsideRoots(ctx, target, roots);
+        published = publish(ctx, target, resolutions, expectRemote, cwd);
+      }
       if (!elsewhere) rmSync(absGitPath(root, CONFLICT_STATE_NAME), { force: true });
+      rmSync(absGitPath(root, CREDENTIAL_STATE_NAME), { force: true });
       const moved = published.sha === head || elsewhere || opts.keepCheckout ? { checkout: 'unchanged' as const } : advanceWithLock(root, published.sha, head, onlyWhenClean, opts.lockWaitMs);
       return { published, moved };
     } catch (e) {
       if ((e as { code?: string }).code === 'integrate_conflict' && !elsewhere) recordConflict(root, ctx.branch, e);
+      if ((e as { code?: string }).code === 'push_credential_refused') recordCredentialRefusalFile(absGitPath(root, CREDENTIAL_STATE_NAME), e);
       if (requested) writeFileSync(requestPath, `${process.pid}\n`);
       throw e;
     }
@@ -1648,7 +1584,7 @@ export function commitAndPush(opts: CommitPushOptions): CommitPushResult {
   }
   // Publishers that found the push lock busy left a request; honor it after releasing (no commit is stranded).
   for (let i = 0; i < 16 && existsSync(requestPath); i++) {
-    const again = acquireNativeLockSync(publishLockPath, { timeoutMs: 0 });
+    const again = claim(0);
     if (!again) break;
     try { cycle(true, null); } catch { break; } finally { again.release(); }
   }
@@ -1660,6 +1596,8 @@ export function commitAndPush(opts: CommitPushOptions): CommitPushResult {
     integrated: published.integrated, confirmed: published.confirmed, checkout: moved.checkout, ...(moved.reason ? { lagging_reason: moved.reason } : {}),
     ...(published.quarantined ? { quarantined: published.quarantined } : {}),
     ...(published.superseded ? { superseded_remote_paths: published.superseded } : {}),
+    ...(redaction ? { redaction: { values: redaction.values, rebuilt: redaction.rebuilt, old_head: redaction.old_head, new_head: redaction.new_head, push_target: redaction.push_target, backup_ref: redaction.backup_ref,
+      held: redaction.held, held_commit: redaction.held_commit, side_refs: redaction.side_refs, unsigned: redaction.unsigned, spooled: redaction.spooled, map: redaction.map, rules: redaction.rules }, ...(redaction.notices.length ? { notices: redaction.notices } : {}) } : {}),
   };
   if (skipped.length) throw skippedPathsError(root, skipped, result);
   return result;

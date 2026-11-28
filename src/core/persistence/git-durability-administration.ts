@@ -111,9 +111,10 @@ export type PushProbe = { ok: true; skipped?: 'no_tracking_remote'; remote_moved
  * the push connection, and the Git effect publishes that case itself (it merges the remote commits in memory and pushes,
  * #7010, `pushGitRoot`), so the probe passes it with `remote_moved`. Auth, protected-branch and unreachable refusals still fail.
  */
-export async function probeDurabilityPush(root: string, checkout: { remote: string | null; merge: string | null }, redact: (s: string) => string): Promise<PushProbe> {
+export async function probeDurabilityPush(root: string, checkout: { remote: string | null; merge: string | null }, redact: (s: string) => string,
+  opts: { noHooks?: boolean } = {}): Promise<PushProbe> {
   if (!checkout.remote || !checkout.merge) return { ok: true, skipped: 'no_tracking_remote' };
-  const push = await git(root, ['push', ...GIT_SSRF_SUBCOMMAND_FLAGS, '--dry-run', '--', checkout.remote, `HEAD:${checkout.merge}`], true);
+  const push = await git(root, [...(opts.noHooks ? ['-c', 'core.hooksPath=/dev/null'] : []), 'push', ...GIT_SSRF_SUBCOMMAND_FLAGS, '--dry-run', '--', checkout.remote, `HEAD:${checkout.merge}`], true);
   if (push.code === 0) return { ok: true };
   const detail = redact(`${push.stderr}\n${push.stdout}`).replace(/\s+/g, ' ').trim().slice(0, 200);
   if (NON_FAST_FORWARD.test(push.stderr)) return { ok: true, remote_moved: true,
@@ -331,7 +332,13 @@ export async function runGitDurabilityAdministration(engine: BrainEngine, params
   if (checkout) {
     const agents = patchManagedDurabilityBlock(root, input.sourceId, input.dryRun);
     const file = relative(root, findResolverFile(root) ?? join(root, 'AGENTS.md'));
-    report.agents = { ...agents, ...(agents.status === 'fixed' && !input.dryRun ? { commit: `The durability block is a non-page file: review it and commit it with gbrain git commit-push --path ${root} -m "<msg>" -- ${file}; it rides the owner's next push.` } : {}) };
+    // GST-2767: the verb itself commits nothing (the apply never moves HEAD); whenever the file it owns is not committed,
+    // including an untracked copy an earlier run left while the block is already current, it names the exact door command.
+    const status = input.dryRun ? null : await execFileBounded('git', ['-C', root, 'status', '--porcelain', '--untracked-files=all', '--', file], { timeout: 10_000, env: gitChildEnv({ ...GIT_ENV }) });
+    const pending = !!status && (status.error !== null || status.stdout.trim() !== '');
+    report.agents = { ...agents, file, ...(pending ? {
+      commit: `The durability block is a non-page file: review it and commit it with gbrain git commit-push --path ${root} -m "<msg>" -- ${file}; it rides the owner's next push.`,
+      commit_argv: ['gbrain', 'git', 'commit-push', '--path', root, '-m', `gbrain: durability rules for source ${input.sourceId}`, '--', file] } : {}) };
   }
   if (input.dryRun) {
     const state = await writerAdminState(engine);

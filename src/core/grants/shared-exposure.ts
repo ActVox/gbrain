@@ -32,7 +32,11 @@ import { localFederatedSourceIds, resolveSourceWithTier } from '../source-resolv
 import { privatePagesFilterFragmentFast, resolveExcludePrivatePages } from '../search/private-visibility.ts';
 import { pageTypesForAllowed } from '../facts/conversation-types.ts';
 import type { PrincipalGrant } from './model.ts';
+import { expandReadShared } from './read-shared.ts';
+import { sqlQueryForEngine } from '../sql-query.ts';
 import { brainServes } from '../access/serves.ts';
+import { memberFloorScope } from '../access/member-sources.ts';
+import { STDIO_MAY_ACT_FOR_KEY } from '../access/audience.ts';
 
 export const NOTICE_CODE = 'unscoped_multi_user_token';
 export const BOT_HARNESSES: readonly string[] = ['openclaw', 'hermes', 'grok-bot', 'muse'];
@@ -40,6 +44,8 @@ export const CHANNEL_PLUGINS: readonly string[] = ['telegram', 'discord', 'slack
 const DM_PAGE_TYPES: readonly string[] = ['slack-dm-day', 'dm', 'sms'];
 export const CHAT_PAGE_TYPES: readonly string[] = [...new Set([...pageTypesForAllowed(['slack', 'imessage', 'imessage-daily']), ...DM_PAGE_TYPES,
   'discord', 'telegram', 'whatsapp', 'signal', 'chat', 'channel'])];
+/** GST-2670: the page types an open page counts as sensitive on a brain that serves several people (src/core/access/open-pages.ts). */
+export const SENSITIVE_PAGE_TYPES: readonly string[] = [...new Set([...CHAT_PAGE_TYPES, ...pageTypesForAllowed(['email', 'conversation'])])];
 export const MULTI_CHANNEL_MIN = 2;
 const DOCS = 'docs/mcp/ADMIN.md#one-token-several-people';
 
@@ -61,20 +67,60 @@ export interface ChatCensus { sources: string[]; chat_pages: number; channels: n
 /**
  * The sources a credential reads with no per-call source_ids, as dispatch
  * resolves them: an unscoped legacy token reads the default source plus every
- * federated source (serve-http's noGrantFederatedScope); an unscoped OAuth
+ * federated source (serve-http's noGrantFederatedScope), minus other members'
+ * personal sources when it is bound to a member other than the owner
+ * (GST-3747, memberFloorScope); an unscoped OAuth
  * client reads `default`; a scalar grant its source; a federated grant its
  * read set. A credential without read scope reads nothing.
+ *
+ * GST-2898: the one function that turns a grant into a read set. With the
+ * read-shared switch on, a listed grant (and a client with no list) also reads
+ * the shared set for its bound `member` (grants/read-shared.ts); an unscoped
+ * token already reads the floor, and `none` (also every drifted or malformed
+ * grant) reads nothing whatever the switch says. When the shared set cannot be
+ * read the stored list stands, as the verifiers do.
  */
-export async function credentialReadSources(engine: BrainEngine, grant: Pick<PrincipalGrant, 'principal' | 'scopes' | 'sources'>): Promise<string[]> {
+export async function credentialReadSources(engine: BrainEngine, grant: Pick<PrincipalGrant, 'principal' | 'scopes' | 'sources' | 'readShared'>, member: string | null = null): Promise<string[]> {
   if (!hasScope(grant.scopes, 'read')) return [];
+  const stored = await storedReadSources(engine, grant, member);
+  if (grant.readShared !== true || grant.sources.kind === 'none' || (grant.sources.kind === 'default' && grant.principal.kind === 'legacy_token')) return stored;
+  return (await expandReadShared(sqlQueryForEngine(engine), stored, member)).sources;
+}
+
+async function storedReadSources(engine: BrainEngine, grant: Pick<PrincipalGrant, 'principal' | 'sources'>, member: string | null): Promise<string[]> {
   switch (grant.sources.kind) {
-    case 'default': return grant.principal.kind === 'legacy_token'
-      ? await localFederatedSourceIds(engine, 'default', 'seed_default').catch(() => undefined) ?? ['default']
-      : ['default'];
+    case 'default': {
+      if (grant.principal.kind !== 'legacy_token') return ['default'];
+      const floor = await localFederatedSourceIds(engine, 'default', 'seed_default').catch(() => undefined);
+      if (!floor) return ['default'];
+      return (await memberFloorScope(engine, { sourceId: 'default', localFederatedSourceIds: floor }, async () => member)).localFederatedSourceIds ?? floor;
+    }
     case 'scalar': return [grant.sources.writeSource];
     case 'federated': return [...grant.sources.readSources];
     case 'none': return [];
   }
+}
+
+/**
+ * GST-2898: who reads a source once it is federated, for the `sources federate` message: every live token and
+ * OAuth client split into those whose resolved read set (credentialReadSources) now includes it and those whose does
+ * not. Tokens with no source list and switched keys read it; clients with no source list and explicit lists without
+ * the switch do not, unless they name it.
+ */
+export async function federateReaders(engine: BrainEngine, sourceId: string): Promise<{ tokens: { read: string[]; not: string[] }; clients: { read: string[]; not: string[] } }> {
+  const { grantFromTokenRow, grantFromRow, grantFromClient } = await import('./model.ts');
+  const out = { tokens: { read: [] as string[], not: [] as string[] }, clients: { read: [] as string[], not: [] as string[] } };
+  const member = (row: Record<string, unknown>) => typeof row.member_id === 'string' ? row.member_id : null;
+  for (const row of await engine.executeRaw<Record<string, unknown>>('SELECT * FROM access_tokens WHERE revoked_at IS NULL ORDER BY name, id')) {
+    const reads = await credentialReadSources(engine, grantFromTokenRow(row), member(row));
+    out.tokens[reads.includes(sourceId) ? 'read' : 'not'].push(String(row.name));
+  }
+  for (const row of await engine.executeRaw<Record<string, unknown>>("SELECT * FROM oauth_clients WHERE (to_jsonb(oauth_clients)->>'deleted_at') IS NULL ORDER BY client_name, client_id")) {
+    const grant = grantFromRow(row);
+    const reads = await credentialReadSources(engine, grantFromClient(grant), member(row));
+    out.clients[reads.includes(sourceId) ? 'read' : 'not'].push(grant.clientName || grant.clientId);
+  }
+  return out;
 }
 
 /** What a local stdio server reads with no per-call source_ids (src/mcp/server.ts resolveMcpStdioSourceScope). */
@@ -140,10 +186,18 @@ export function subjectLabel(s: ExposureSubject): string {
 /** Source grants can separate channels only when they sit in different sources. */
 const splitBySource = (census: ChatCensus | null | undefined): boolean => !census || census.chat_sources.length >= 2;
 
-/** The binding command: a credential bound to a member, or the harness's people labelled and its server bound. */
+/** A stdio server a bot harness spawns: several people talk to it, so it acts for each turn's audience (config mcp.stdio_may_act_for). */
+const botStdio = (s: ExposureSubject): boolean => s.kind === 'stdio' && BOT_HARNESSES.includes(s.harness);
+
+/**
+ * The binding command: a credential bound to a member; for a bot harness's stdio server, the members it may act for
+ * (setup refuses --members and --stdio-member there, and the doctor check clears once the list is set); otherwise the
+ * harness's people labelled and its server bound.
+ */
 export function bindArgv(s: ExposureSubject): string[] {
   if (s.kind === 'legacy_token') return ['gbrain', 'auth', 'rescope', '--token', s.name, '--member', '<member>'];
   if (s.kind === 'oauth_client') return ['gbrain', 'auth', 'rescope', '--client', s.id, '--member', '<member>'];
+  if (botStdio(s)) return ['gbrain', 'config', 'set', STDIO_MAY_ACT_FOR_KEY, '<members>'];
   return ['gbrain', 'setup', s.harness, '--serves', 'several', '--members', '<id,...>'];
 }
 
@@ -177,6 +231,7 @@ export function remedyText(s: ExposureSubject, census?: ChatCensus | null): stri
   const target = s.kind === 'legacy_token' ? `--token ${s.name}` : s.kind === 'oauth_client' ? `--client ${s.id}` : null;
   const steps: string[] = [target
     ? `bind the credential to the person who uses this agent (gbrain auth rescope ${target} --member <id>), or, for one agent several people share, to their audience (gbrain auth rescope ${target} --may-act-for <members>; its harness then names each request's audience)`
+    : botStdio(s) ? `let this harness's server act for each person it answers (${bindArgv(s).join(' ')}, after labelling them with gbrain access serves several --members <id,...>; its harness then names each turn's audience, and a call that names none reads everything the server reads)`
     : `label each person and bind this harness's server (${bindArgv(s).join(' ')}; --stdio-member <member> when one person alone uses the harness)`];
   if (splitBySource(census)) {
     steps.push(s.kind === 'stdio'
@@ -194,7 +249,8 @@ export function exposureFix(s: ExposureSubject, census?: ChatCensus | null): Act
   const verify = { argv: ['gbrain', 'doctor', '--only', NOTICE_CODE, '--json'] };
   const message = `${subjectLabel(s)} lets the agent read every channel it reaches, so when several people use the agent it may show one person another person's messages. ${remedyText(s, census).replace(/^Fix: (.)/, (_m, c: string) => c.toUpperCase())}`;
   return { ask_user: true, argv: bindArgv(s), consent: ['credentials'], actor: 'agent', requires_exclusive: false, docs: DOCS, verify,
-    inputs: s.kind === 'stdio'
+    inputs: botStdio(s) ? [{ name: 'members', how: 'Ask the user who talks to this agent (gbrain access member list), comma-separated; label new people first with gbrain access serves several --members <id,...>.' }]
+      : s.kind === 'stdio'
       ? [{ name: 'id,...', how: 'Ask the user who talks to this agent (gbrain access member list); use --stdio-member <member> instead when one person alone uses it.' }]
       : [{ name: 'member', how: 'Ask the user which member uses this agent (gbrain access member list); when several people share it, rescope with --may-act-for <members> instead.' }],
     why: 'A bound credential reads only what its member, or each request\'s audience, may read; the secret is unchanged.', user_message: message };
@@ -226,4 +282,20 @@ export function writeExposureNotice(notice: Notice | null): void {
     const out = renderCliNotices([renderNotice(notice, cliRenderContext())], { json: false, tty: isInteractive(), stdoutIsData: true });
     if (out.stderr) process.stderr.write(out.stderr);
   } catch { /* a warning never breaks the install */ }
+}
+
+/**
+ * GST-2898: what `sources federate` prints after a source becomes federated: the keys that now read it and those
+ * that do not, tokens and clients apart (message only; nothing is rewritten). Empty when the keys cannot be read.
+ */
+export async function federateReaderLines(engine: BrainEngine, id: string): Promise<string[]> {
+  const who = await federateReaders(engine, id).catch(() => null);
+  if (!who) return [];
+  const names = (list: string[]) => list.length ? `${list.slice(0, 8).join(', ')}${list.length > 8 ? ` and ${list.length - 8} more` : ''}` : 'none';
+  const lines = [
+    `  Tokens that read it now (no source list, or read-shared on): ${names(who.tokens.read)}. Tokens that do not (an explicit source list): ${names(who.tokens.not)}.`,
+    `  OAuth clients that read it now (read-shared on, or listing it): ${names(who.clients.read)}. Clients that do not (no source list, or a list without read-shared): ${names(who.clients.not)}.`,
+  ];
+  if (who.tokens.not.length || who.clients.not.length) lines.push('  To add it to a key, run gbrain auth rescope --token <name> --read-shared on (or --client <id>), which also reads every source shared later.');
+  return lines;
 }

@@ -26,7 +26,7 @@ import postgres from '#postgres';
 import type { BrainEngine } from '../src/core/engine.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { buildChecks, type Check } from '../src/commands/doctor.ts';
-import { CHEAP_INCIDENT_CHECKS, DOCTOR_CHECK_REGISTRY, runDoctorRegistry } from '../src/commands/doctor/registry.ts';
+import { CHEAP_INCIDENT_CHECKS, DOCTOR_CHECK_REGISTRY, LOST_WRITE_CHECKS, runDoctorRegistry } from '../src/commands/doctor/registry.ts';
 import { connectionGateEntry } from '../src/commands/doctor/checks/db-connection.ts';
 import { frontmatterEntry } from '../src/commands/doctor/checks/content-quality.ts';
 import { homeDirInWorktreeEntry } from '../src/commands/doctor/checks/local-audits.ts';
@@ -54,12 +54,14 @@ function ctxFor(engine: BrainEngine | null, args: string[]): DoctorContext {
  * The engine with executeRaw delayed for statements matching `slow›, and statements matching `count› counted.
  * `settled()` resolves once every delayed statement has finished, so none outlives its test.
  */
-function instrumented(engine: BrainEngine, opts: { slow?: { match: RegExp; ms: number }; count?: RegExp } = {}): BrainEngine & { counted: number; settled: () => Promise<void> } {
+function instrumented(engine: BrainEngine, opts: { slow?: { match: RegExp; ms: number }; count?: RegExp; countMember?: string } = {}): BrainEngine & { counted: number; settled: () => Promise<void> } {
   const state = { counted: 0, delayed: new Set<Promise<unknown>>() };
   return new Proxy(engine, {
     get(target, key) {
       if (key === 'counted') return state.counted;
       if (key === 'settled') return async () => { await Promise.allSettled([...state.delayed]); };
+      // The forecast's topology read is one statement inside the typed readCapacityForecastInputs member now; the member's calls are counted.
+      if (opts.countMember && key === opts.countMember) return (...args: unknown[]) => { state.counted++; return (target as unknown as Record<string, (...a: unknown[]) => unknown>)[key](...args); };
       if (key === 'executeRaw') {
         return (sql: string, params?: unknown[], o?: unknown) => {
           if (opts.count?.test(sql)) state.counted++;
@@ -101,6 +103,18 @@ test('C2: every entry that emits a cheap incident check runs before the first fu
   expect(after.slice(firstScan).filter(cheap).map((e) => e.name)).toEqual([]);
   const emitted = new Set(DOCTOR_CHECK_REGISTRY.flatMap((e) => e.emits));
   expect([...CHEAP_INCIDENT_CHECKS].filter((n) => !emitted.has(n))).toEqual([]);
+});
+
+test('GBRA-541: every entry that emits a lost-write check runs right after the privacy check, before the full scans', () => {
+  const gate = DOCTOR_CHECK_REGISTRY.indexOf(connectionGateEntry);
+  const after = DOCTOR_CHECK_REGISTRY.slice(gate + 1);
+  const lostWrite = (e: DoctorEntry) => e.emits.some((n) => LOST_WRITE_CHECKS.has(n));
+  const early = (e: DoctorEntry) => e.tier === 'ops' || e.emits.some((n) => CHEAP_INCIDENT_CHECKS.has(n) || n === 'derived_visibility') || lostWrite(e);
+  const firstOther = after.findIndex((e) => !early(e));
+  expect(firstOther).toBeGreaterThan(0);
+  expect(after.slice(firstOther).filter(lostWrite).map((e) => e.name)).toEqual([]);
+  const emitted = new Set(DOCTOR_CHECK_REGISTRY.flatMap((e) => e.emits));
+  expect([...LOST_WRITE_CHECKS].filter((n) => !emitted.has(n))).toEqual([]);
 });
 
 test('#8979: a local probe that hangs is killed at its entry deadline instead of blocking the run past it', async () => {
@@ -320,7 +334,7 @@ for (const kind of testBackends()) {
     }, 30_000);
 
     test('Postgres: entry A out of time mid-forecast never makes entry B report a counter-only ok, and the run forecasts once', async () => {
-      const counting = instrumented(engine, { count: /FROM persistence_topology_changes/ });
+      const counting = instrumented(engine, { count: /FROM persistence_topology_changes/, countMember: 'readCapacityForecastInputs' });
       const lock = await lockTable(databaseUrl, 'persistence_requests', 1_500);
       try {
         const a = { ...persistenceCapacityEntry, name: 'capacity_a' };
