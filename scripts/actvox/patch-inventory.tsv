@@ -98,9 +98,9 @@ test/tool-catalog.test.ts	test	2	with its code patch
 .github/workflows/e2e.yml	ci	36	no (ActVox runner/CI policy)	runner labels only; paid opt-in dropped at v0.60.428.0 (upstream #5903 GBRAIN_PAID_LANES)
 .github/workflows/heavy-tests.yml	ci	14	no (ActVox runner/CI policy)	runner labels only; paid opt-in dropped at v0.60.428.0 (upstream #5903 GBRAIN_PAID_LANES)
 .github/workflows/native-locks.yml	ci	8	no (ActVox runner/CI policy)	
-.github/workflows/persistence-validation.yml	ci	14	no (ActVox runner/CI policy)	
+.github/workflows/persistence-validation.yml	ci	16	no (ActVox runner/CI policy)	
 .github/workflows/semgrep.yml	ci	30	no (fork integration baseline selector)	
-.github/workflows/test.yml	ci	44	no (ActVox runner/CI policy)	runner labels only (security matrix rewrite dropped at v0.60.428.0: the label swap routes ubuntu-latest to ubuntu-24.04)
+.github/workflows/test.yml	ci	46	no (ActVox runner/CI policy)	runner labels only (security matrix rewrite dropped at v0.60.428.0: the label swap routes ubuntu-latest to ubuntu-24.04)
 .github/workflows/ci-health.yml	ci	2	no (ActVox runner/CI policy)	runner labels only
 .github/workflows/convergence-nightly.yml	ci	4	no (ActVox runner/CI policy)	runner labels only
 .github/workflows/fix-wave-closeout.yml	ci	2	no (ActVox runner/CI policy)	runner labels only
@@ -110,7 +110,7 @@ test/tool-catalog.test.ts	test	2	with its code patch
 .github/workflows/scale-tier.yml	ci	6	no (ActVox runner/CI policy)	runner labels only
 .github/workflows/stress.yml	ci	6	no (ActVox runner/CI policy)	runner labels only
 .github/workflows/sync-freshness-gate.yml	ci	2	no (ActVox runner/CI policy)	runner labels only
-.github/workflows/tla-spec.yml	ci	2	no (ActVox runner/CI policy)	runner labels only
+.github/workflows/tla-spec.yml	ci	6	no (ActVox runner/CI policy)	runner labels only
 .github/workflows/harness-check.yml	ci	2	no (ActVox runner/CI policy)	runner labels only (new upstream workflow at v0.60.715.0)
 .github/workflows/skill-resolver-bench.yml	ci	2	no (ActVox runner/CI policy)	runner labels only (new upstream workflow at v0.60.715.0)
 .github/workflows/upgrade-matrix.yml	ci	8	no (ActVox runner/CI policy)	runner labels only (new upstream workflow at v0.60.715.0)
