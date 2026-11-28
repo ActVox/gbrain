@@ -1,6 +1,12 @@
 {
   "golden": [
     {
+      "handlers": [],
+      "method": "disable",
+      "path": "x-powered-by",
+      "when": []
+    },
+    {
       "handlers": [
         "resolveTrustProxy(process . env . GBRAIN_HTTP_TRUST_PROXY)"
       ],
@@ -30,6 +36,20 @@
       ],
       "method": "use",
       "path": null,
+      "when": []
+    },
+    {
+      "handlers": [
+        "<inline>"
+      ],
+      "method": "use",
+      "path": [
+        "/mcp",
+        "/token",
+        "/authorize",
+        "/register",
+        "/revoke"
+      ],
       "when": []
     },
     {

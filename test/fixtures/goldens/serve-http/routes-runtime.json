@@ -27,6 +27,19 @@
         },
         {
           "handlers": [
+            "<anonymous>"
+          ],
+          "method": "use",
+          "path": [
+            "/mcp",
+            "/token",
+            "/authorize",
+            "/register",
+            "/revoke"
+          ]
+        },
+        {
+          "handlers": [
             "corsMiddleware"
           ],
           "method": "use",
@@ -809,6 +822,19 @@
           ],
           "method": "use",
           "path": null
+        },
+        {
+          "handlers": [
+            "<anonymous>"
+          ],
+          "method": "use",
+          "path": [
+            "/mcp",
+            "/token",
+            "/authorize",
+            "/register",
+            "/revoke"
+          ]
         },
         {
           "handlers": [
