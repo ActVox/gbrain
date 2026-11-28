@@ -876,7 +876,8 @@ export class TimelineBatchError extends Error {
 
 /** runExtract's failure path: a TimelineBatchError is reported and its partial
  * result still prints (#2057 parity, exit verdict 1); anything else exits 1. */
-function extractFailureResult(e: unknown): ExtractResult {
+async function extractFailureResult(e: unknown, jsonMode: boolean): Promise<ExtractResult> {
+  if ((await import('../core/engine-capability-refusal.ts')).isEngineCapabilityRefusal(e)) (await import('../cli/cli-error.ts')).exitCliError(e, 'extract', { json: jsonMode }); // keeps its code under --json
   console.error(e instanceof Error ? e.message : String(e));
   setCliExitVerdict(1);
   if (e instanceof TimelineBatchError) return e.result;
@@ -1364,8 +1365,7 @@ export async function runExtract(engine: BrainEngine, args: string[], authority?
     }
     if (result.timeline_refused) setCliExitVerdict(1);
   } catch (e) {
-    if ((await import('../core/engine-capability-refusal.ts')).isEngineCapabilityRefusal(e)) (await import('../cli/cli-error.ts')).exitCliError(e, 'extract', { json: jsonMode }); // keeps its code under --json
-    result = extractFailureResult(e);
+    result = await extractFailureResult(e, jsonMode);
   }
 
   if (jsonMode) {

@@ -1818,6 +1818,9 @@ src/core/search/keyword-or-rarity.ts#rankOrFallbackByRarity	promise_catch_empty	
 src/core/search/keyword-paging.ts#keywordOnlyBounds<anon@2>	promise_catch_empty	1	landed on master (#9981) after this guard was written; known debt, fix by a typed degraded marker
 src/core/search/mode.ts#loadSearchModeConfig>safeGet	catch_empty	1
 src/core/search/modes-report.ts#buildModesReport	catch_empty	1
+src/core/search/operational-memory.ts#admittedCanonicalHits	capability_refusal_swallowed	1	ActVox fork patch (scripts/actvox/patch-inventory.tsv); stays until the patch is upstreamed or converted
+src/core/search/operational-memory.ts#admittedCanonicalHits	catch_empty	1	ActVox fork patch (scripts/actvox/patch-inventory.tsv); stays until the patch is upstreamed or converted
+src/core/search/operational-memory.ts#loadOperationalMemoryPolicy	catch_empty	1	ActVox fork patch (scripts/actvox/patch-inventory.tsv); stays until the patch is upstreamed or converted
 src/core/search/page-rank-cut.ts#readConfig	catch_empty	1
 src/core/search/private-visibility.ts#remotePrivacyRelaxed	catch_empty	1
 src/core/search/projection-readiness.ts#probeUncached	capability_refusal_swallowed	1

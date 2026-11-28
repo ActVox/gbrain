@@ -3,7 +3,7 @@
 > GBrain is a personal knowledge brain and GStack mod for agent platforms. Pluggable engines (PGLite default, Postgres+pgvector for scale), contract-first operations, fat-markdown skills, and one agent operator contract for every error and recommendation. Teaches agents brain ops, ingestion, enrichment, scheduling, identity, and access control.
 
 This file concatenates core GBrain documentation for single-fetch ingestion.
-For the link-only index, see `llms.txt`. Source of truth: https://github.com/garrytan/gbrain.
+For the link-only index, see `llms.txt`. Source of truth: https://github.com/ActVox/gbrain.
 
 # Choose your agent setup
 
@@ -11,7 +11,7 @@ For the link-only index, see `llms.txt`. Source of truth: https://github.com/gar
 
 ## AGENTS.md
 
-Source: https://raw.githubusercontent.com/garrytan/gbrain/master/AGENTS.md
+Source: https://raw.githubusercontent.com/ActVox/gbrain/master/AGENTS.md
 
 # Agents working on GBrain
 
@@ -408,7 +408,7 @@ publishing: `LLMS_REPO_BASE=https://raw.githubusercontent.com/your-org/your-fork
 
 ## CLAUDE.md
 
-Source: https://raw.githubusercontent.com/garrytan/gbrain/master/CLAUDE.md
+Source: https://raw.githubusercontent.com/ActVox/gbrain/master/CLAUDE.md
 
 # CLAUDE.md
 
@@ -783,6 +783,8 @@ four numeric segments are required first. Historical 3-segment versions
 only: scope, merge, deployment, paid-work and validation approvals still apply.
 CI rejects mismatched `VERSION`/`package.json` or versions not newer than master.
 
+**ActVox fork exception:** in ActVox/gbrain, an upstream integration carries upstream's exact version, and a fork-only release between integrations bumps only the `.MICRO` slot (for example `0.60.27.1`). Never take PATCH for a fork-only release; that number belongs to upstream. Fork release notes go in `CHANGELOG.actvox.md`. The upstream-merge resolver re-inserts this paragraph after each integration; see `docs/operations/fork-upstream-production-branching.md`.
+
 ### Version consistency and conflict recovery
 
 After version-related edits or merges, verify `VERSION`, `package.json`, and the
@@ -931,7 +933,7 @@ installation is not proof of native use. Read
 
 ## INSTALL_FOR_AGENTS.md
 
-Source: https://raw.githubusercontent.com/garrytan/gbrain/master/INSTALL_FOR_AGENTS.md
+Source: https://raw.githubusercontent.com/ActVox/gbrain/master/INSTALL_FOR_AGENTS.md
 
 # GBrain Installation Guide for AI Agents
 
@@ -1917,7 +1919,7 @@ TTY-only (`GBRAIN_BANNER=1` forces it, `GBRAIN_NO_BANNER=1` hides it).
 
 ## docs/STABILITY.md
 
-Source: https://raw.githubusercontent.com/garrytan/gbrain/master/docs/STABILITY.md
+Source: https://raw.githubusercontent.com/ActVox/gbrain/master/docs/STABILITY.md
 
 # Stability: which gbrain you get and how it changes
 
@@ -2050,7 +2052,7 @@ Every release is also published on the **alpha** channel, as a GitHub pre-releas
 
 ## docs/protocol/AGENT_OPERATOR_v1.md
 
-Source: https://raw.githubusercontent.com/garrytan/gbrain/master/docs/protocol/AGENT_OPERATOR_v1.md
+Source: https://raw.githubusercontent.com/ActVox/gbrain/master/docs/protocol/AGENT_OPERATOR_v1.md
 
 # AGENT_OPERATOR v1: how an agent operates gbrain
 
@@ -3451,7 +3453,7 @@ the decision table above and compare. Docs URLs are stored as
 
 ## skills/RESOLVER.md
 
-Source: https://raw.githubusercontent.com/garrytan/gbrain/master/skills/RESOLVER.md
+Source: https://raw.githubusercontent.com/ActVox/gbrain/master/skills/RESOLVER.md
 
 # GBrain Skill Resolver
 
@@ -3684,7 +3686,7 @@ These apply to ALL brain-writing skills:
 
 ## README.md
 
-Source: https://raw.githubusercontent.com/garrytan/gbrain/master/README.md
+Source: https://raw.githubusercontent.com/ActVox/gbrain/master/README.md
 
 <h1><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/brand/gbrain-wordmark-light.svg"><img src="docs/images/brand/gbrain-wordmark.svg" alt="GBrain" height="52"></picture></h1>
 
@@ -4133,7 +4135,7 @@ Community PR contributors are credited in `CHANGELOG.md` per release. Attributio
 
 ## docs/ENGINES.md
 
-Source: https://raw.githubusercontent.com/garrytan/gbrain/master/docs/ENGINES.md
+Source: https://raw.githubusercontent.com/ActVox/gbrain/master/docs/ENGINES.md
 
 # Pluggable Engine Architecture
 
@@ -6453,7 +6455,7 @@ PGLite speaks Postgres SQL, so no FTS5/sqlite-vss dialect is needed.
 
 ## docs/guides/cron-schedule.md
 
-Source: https://raw.githubusercontent.com/garrytan/gbrain/master/docs/guides/cron-schedule.md
+Source: https://raw.githubusercontent.com/ActVox/gbrain/master/docs/guides/cron-schedule.md
 
 # Reference Cron Schedule
 
@@ -7028,7 +7030,7 @@ already queued.
 
 ## docs/guides/troubleshooting.md
 
-Source: https://raw.githubusercontent.com/garrytan/gbrain/master/docs/guides/troubleshooting.md
+Source: https://raw.githubusercontent.com/ActVox/gbrain/master/docs/guides/troubleshooting.md
 
 # Troubleshooting
 
