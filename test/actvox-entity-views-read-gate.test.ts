@@ -5,6 +5,9 @@
  * still does. Before the patch both views used a weaker gate, so a client could read text from pages search hides.
  * Facts in an archived source never resolve or contribute, and a timeline row whose event page fails that page gate,
  * or a timeline row below the floor, never contributes.
+ * The page gate also carries search's served-text projection check (a page whose projection is not served) and, for
+ * remote callers, the safe-chunk fence (a page chunked before SAFE_FENCE_CHUNKER_VERSION). A fact citation names its
+ * provenance page only when that page passes the page gate, as the search facts arm names a page only when readable.
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
@@ -185,5 +188,74 @@ describe('ActVox fork patch: entity views read gate', () => {
     const floored = await views({ ...localCtx(engine, sourceId), auth: { minTrust: 'unknown' } } as never);
     expect(floored.timelineText).not.toContain('Tavira');
     expect(floored.timelineText).toContain('Porto');
+  }, 60_000);
+
+  test('a page whose text projection is not served never contributes', async () => {
+    const { sourceId, hiddenId } = await seed(engine, 'notes/acme-example-unprojected', 'Setubal');
+    await addHiddenTimelineRow(engine, hiddenId, 'Setubal');
+    const before = await views(localCtx(engine, sourceId));
+    expect(before.values).toEqual(['Lisbon', 'Porto', 'Setubal']);
+    expect(before.timelineText).toContain('Setubal');
+
+    await engine.executeRaw('UPDATE pages SET text_projection_revision = NULL WHERE id = $1', [hiddenId]);
+    const after = await views(localCtx(engine, sourceId));
+    expect(after.values).toEqual(['Lisbon', 'Porto']);
+    expect(JSON.stringify(after.conflicts)).not.toContain('Setubal');
+    expect(after.timelineText).not.toContain('Setubal');
+    expect(after.timelineText).toContain('Porto');
+  }, 60_000);
+
+  test('an entity page whose text projection is not served does not resolve the entity', async () => {
+    const sourceId = await newSource(engine);
+    await putPage(engine, sourceId, ENTITY, page('company', 'Acme secret title', 'Acme example builds widgets in Lisbon.'));
+    await engine.executeRaw('UPDATE pages SET text_projection_revision = NULL WHERE source_id = $1 AND slug = $2', [sourceId, ENTITY]);
+    const read = await views(localCtx(engine, sourceId));
+    expect(read.conflicts).toMatchObject({ found: false, entity: null });
+    expect(read.timeline).toMatchObject({ found: false, entity: null });
+    expect(JSON.stringify([read.conflicts, read.timeline])).not.toContain('Acme secret title');
+  }, 60_000);
+
+  test('a remote caller never reads a page below the safe-chunk fence; a local caller still does', async () => {
+    const { sourceId, hiddenId } = await seed(engine, 'notes/acme-example-unsealed', 'Beja');
+    await addHiddenTimelineRow(engine, hiddenId, 'Beja');
+    await engine.executeRaw('UPDATE pages SET chunker_version = 3 WHERE id = $1', [hiddenId]);
+    const local = await views(localCtx(engine, sourceId));
+    expect(local.values).toEqual(['Beja', 'Lisbon', 'Porto']);
+    expect(local.timelineText).toContain('Beja');
+
+    const remote = await views({ ...localCtx(engine, sourceId), remote: true } as never);
+    expect(remote.values).toEqual(['Lisbon', 'Porto']);
+    expect(JSON.stringify(remote.conflicts)).not.toContain('Beja');
+    expect(remote.timelineText).not.toContain('Beja');
+    expect(remote.timelineText).toContain('Porto');
+  }, 60_000);
+
+  test('a fact citation never names a provenance page that fails the page gate', async () => {
+    const sourceId = await newSource(engine);
+    await putPage(engine, sourceId, ENTITY, page('company', 'Acme example', 'Acme example makes widgets.', 'date: 2024-01-10\n'));
+    await putPage(engine, sourceId, 'notes/open-provenance', page('note', 'Open note', 'Acme example notes.', 'date: 2026-01-01\n'));
+    await putPage(engine, sourceId, 'notes/secret-provenance-zq9', page('note', 'Secret note', 'Acme example notes.', 'date: 2026-01-01\n'));
+    for (const [city, day, prov] of [['Lisbon', '2026-01-05', 'notes/open-provenance'], ['Porto', '2026-02-05', 'notes/secret-provenance-zq9']] as const) {
+      await engine.executeRaw(`INSERT INTO facts (source_id, entity_slug, fact, kind, source, visibility, confidence, valid_from, source_markdown_slug, dimension, value)
+        VALUES ($1, $2, $3, 'fact', 'test', 'world', 1, $4::date, $5, 'hq_city', $6)`, [sourceId, ENTITY, `Acme example has its headquarters in ${city}`, day, prov, city]);
+    }
+    const secretId = await pageId(engine, sourceId, 'notes/secret-provenance-zq9');
+    await engine.executeRaw(`UPDATE pages SET trust_tier = 'external_untrusted' WHERE id = $1`, [secretId]);
+    const citations = (v: Record<string, any>) => [
+      ...(v.conflicts.conflicts as Array<{ values: Array<{ citations: Array<{ fact_id: number | null; page_slug: string | null }> }> }>)
+        .flatMap(c => c.values.flatMap(x => x.citations)),
+      ...(v.timeline.events as Array<{ citation: { fact_id: number | null; page_slug: string | null } }>).map(e => e.citation),
+    ].filter(c => c.fact_id !== null);
+
+    const open = await views(localCtx(engine, sourceId));
+    expect(citations(open).map(c => c.page_slug)).toContain('notes/secret-provenance-zq9');
+    expect(citations(open).map(c => c.page_slug)).toContain('notes/open-provenance');
+
+    const floored = await views({ ...localCtx(engine, sourceId), auth: { minTrust: 'unknown' } } as never);
+    const cites = citations(floored);
+    expect(JSON.stringify([floored.conflicts, floored.timeline])).toContain('Porto');
+    expect(JSON.stringify([floored.conflicts, floored.timeline])).not.toContain('secret-provenance-zq9');
+    expect(cites.map(c => c.page_slug)).toContain('notes/open-provenance');
+    expect(cites.some(c => c.page_slug === null)).toBe(true);
   }, 60_000);
 });

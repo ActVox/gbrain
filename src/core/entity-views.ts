@@ -23,6 +23,7 @@ import { quarantineFilterFragment, quarantinedProvenanceFilterFragment } from '.
 import { privateFactFilterForReader, privatePagesFilterForCaller, privateTimelineEventFilterForCaller } from './search/private-visibility.ts';
 import { ENDED_FACT_SQL } from './search/fact-relevance.ts';
 import { pageEligibleSql, projectionEligibleSql, rederiveHiddenSql } from './eligibility/sql.ts';
+import { requiresSafeChunks, safeChunksFilter, servedTextProjectionFilter } from './search/safe-chunks.ts';
 import type { ReadEligibility } from './eligibility/policy.ts';
 
 export const VIEWS_MAX_PAGES = 100;
@@ -67,6 +68,8 @@ export interface ViewReadOpts {
   worldOnlyFacts: boolean;
   /** Apply the caller's page and fact read gates (private pages hidden). */
   excludePrivate: boolean;
+  /** ActVox fork patch: withhold pages chunked before the safe-chunk fence, as search does for remote callers (default: excludePrivate). */
+  requireSafeChunks?: boolean;
   /** Extra page filter run in code (a slug-fenced caller); true keeps the page. */
   pageAllowed?: (slug: string) => boolean;
   /** Optional SQL LIKE patterns mirroring the caller's slug fence so SQL LIMIT/counts exclude out-of-fence rows. */
@@ -79,15 +82,22 @@ interface EntityRow { id: number | null; slug: string; source_id: string; title:
 
 const escapeRegex = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const iso = (v: unknown): string | null => (v === null || v === undefined ? null : new Date(v as string).toISOString());
-// ActVox fork patch: the page gate of search (buildVisibilityClause): needs_rederive marks, archived sources and the read floor.
+// ActVox fork patch: the page gate of search (buildVisibilityClause): needs_rederive marks, the served text projection,
+// archived sources, the read floor and (remote callers) the safe-chunk fence, a page-level check on chunker_version.
 // Positive match, as search: a source row the caller cannot see (RLS) never counts as live.
 const liveSourceSql = (a: string) => `EXISTS (SELECT 1 FROM sources ev_src WHERE ev_src.id = ${a}.source_id AND NOT ev_src.archived)`;
-const pageGate = (a: string, o: ViewReadOpts) => `AND ${rederiveHiddenSql('pages', a)} AND ${liveSourceSql(a)}
-  AND ${pageEligibleSql(a, o.eligibility)} ${o.excludePrivate ? `AND ${privatePagesFilterForCaller(a)}` : ''}`;
+const pageGate = (a: string, o: ViewReadOpts) => `AND ${rederiveHiddenSql('pages', a)} AND ${servedTextProjectionFilter(a)} AND ${liveSourceSql(a)}
+  AND ${pageEligibleSql(a, o.eligibility)} ${o.excludePrivate ? `AND ${privatePagesFilterForCaller(a)}` : ''}
+  ${requiresSafeChunks({ requireSafeChunks: o.requireSafeChunks, excludePrivate: o.excludePrivate }) ? `AND ${safeChunksFilter(a)}` : ''}`;
 // ActVox fork patch: a fact in an archived source never contributes, as search's live-source check (read-policy-sql.ts).
 const factGate = (a: string, o: ViewReadOpts) => `AND ${liveSourceSql(a)} ${o.worldOnlyFacts ? `AND ${a}.visibility = 'world'` : ''} ${o.excludePrivate ? `AND ${privateFactFilterForReader(a)}` : ''}`;
 const factAllowed = (f: { source_markdown_slug: string | null }, o: ViewReadOpts) => !o.pageAllowed || !f.source_markdown_slug || o.pageAllowed(f.source_markdown_slug);
 const readablePage = (a: string) => `${a}.deleted_at IS NULL AND ${a}.type NOT IN ('question', 'synthesis') AND NOT (${a}.frontmatter ? '${PINNED_QUESTION_MARKER}') AND ${quarantineFilterFragment(a)}`;
+// ActVox fork patch: a fact citation names its provenance page only when the caller may read that page (deleted,
+// quarantine, pinned question and the page gate), as the search facts arm names a page only through pageReadFilter.
+const citedProvenanceSql = (o: ViewReadOpts) => `CASE WHEN f.source_markdown_slug IS NOT NULL AND EXISTS (SELECT 1 FROM pages cp
+    WHERE cp.source_id = f.source_id AND cp.slug = f.source_markdown_slug AND cp.deleted_at IS NULL AND NOT (cp.frontmatter ? '${PINNED_QUESTION_MARKER}')
+      AND ${quarantineFilterFragment('cp')} ${pageGate('cp', o)}) THEN f.source_markdown_slug END AS cited_slug`;
 
 const PAGE_EXTRACTION_SOURCES_SQL = PAGE_EXTRACTION_SOURCE_LIST.map(s => `'${s}'`).join(', ');
 const timelineSupersededFactSql = (o: ViewReadOpts, fenceParam: string) => `(${ENDED_FACT_SQL})
@@ -132,9 +142,9 @@ export async function entityConflicts(engine: BrainEngine, slug: string, o: View
   const e = await resolveEntity(engine, slug, o);
   if (!e) return { found: false, entity: null, conflicts: [], scanned: { pages: 0, paragraphs: 0, facts: 0 }, truncated: false };
   const pages = await entityPages(engine, e, o);
-  const facts = await engine.executeRaw<{ id: string | number; fact: string; source_markdown_slug: string | null; dimension: string | null; value: string | null;
+  const facts = await engine.executeRaw<{ id: string | number; fact: string; source_markdown_slug: string | null; cited_slug: string | null; dimension: string | null; value: string | null;
     claim_key: string | null; claim_value: number | null; event_ts: unknown }>(
-    `SELECT f.id, f.fact, f.source_markdown_slug, f.dimension, f.value, ${claimKeySql('f')} AS claim_key, f.claim_value, COALESCE(f.valid_from, f.created_at) AS event_ts
+    `SELECT f.id, f.fact, f.source_markdown_slug, ${citedProvenanceSql(o)}, f.dimension, f.value, ${claimKeySql('f')} AS claim_key, f.claim_value, COALESCE(f.valid_from, f.created_at) AS event_ts
      FROM facts f WHERE f.source_id = $1 AND f.entity_slug = $2 AND f.expired_at IS NULL AND f.superseded_by IS NULL
        AND (f.valid_until IS NULL OR f.valid_until > now()) AND ${quarantinedProvenanceFilterFragment('f')} AND ${projectionEligibleSql('facts', 'f', o.eligibility)} ${factGate('f', o)}
      ORDER BY f.id DESC LIMIT ${VIEWS_MAX_FACTS}`, [e.source_id, e.slug]);
@@ -162,7 +172,7 @@ export async function entityConflicts(engine: BrainEngine, slug: string, o: View
   }
   const visibleFacts = facts.filter(f => factAllowed(f, o));
   for (const f of visibleFacts) {
-    const cite = (quote: string): ViewCitation => ({ source_id: e.source_id, page_slug: f.source_markdown_slug, paragraph_id: null, anchor: null, fact_id: Number(f.id),
+    const cite = (quote: string): ViewCitation => ({ source_id: e.source_id, page_slug: f.cited_slug, paragraph_id: null, anchor: null, fact_id: Number(f.id),
       timeline_id: null, event_ts: iso(f.event_ts), quote: quote.slice(0, QUOTE_CHARS) });
     if (f.dimension && f.value) add('dimension', `dimension:${f.dimension}`, f.value.trim().toLowerCase(), f.value.trim(), false, cite(f.fact));
     if (f.claim_key && f.claim_value !== null) add('claim', `claim:${f.claim_key}`, String(Number(f.claim_value)), String(Number(f.claim_value)), false, cite(f.fact));
@@ -224,8 +234,8 @@ export async function entityTimeline(engine: BrainEngine, slug: string, o: ViewR
      SELECT * FROM direct_rows UNION ALL SELECT * FROM heading_rows`,
     [e.source_id, e.slug, pattern, o.after ?? null, o.before ?? null, headingPattern, sqlFence, o.sourceIds]);
   const factRowLimit = o.pageAllowed && !sqlFence ? VIEWS_MAX_FACTS : limit + 1;
-  const facts = await engine.executeRaw<{ id: string | number; fact: string; source_markdown_slug: string | null; origin_slug: string | null; event_ts: unknown; superseded: boolean; ended: boolean }>(
-    `SELECT f.id, f.fact, f.source_markdown_slug,
+  const facts = await engine.executeRaw<{ id: string | number; fact: string; source_markdown_slug: string | null; cited_slug: string | null; origin_slug: string | null; event_ts: unknown; superseded: boolean; ended: boolean }>(
+    `SELECT f.id, f.fact, f.source_markdown_slug, ${citedProvenanceSql(o)},
        CASE WHEN f.source_markdown_slug IS NULL AND f.source IN (${PAGE_EXTRACTION_SOURCES_SQL}) THEN ${contextHeadSql('f')} ELSE f.source_markdown_slug END AS origin_slug,
        f.valid_from AS event_ts, f.superseded_by IS NOT NULL AS superseded, (f.valid_until IS NOT NULL AND f.valid_until <= now()) AS ended
      FROM facts f WHERE f.source_id = $1 AND f.entity_slug = $2 AND (f.expired_at IS NULL OR (${timelineSupersededFactSql(o, '$5::text[]')})) AND f.valid_from IS NOT NULL
@@ -276,7 +286,7 @@ export async function entityTimeline(engine: BrainEngine, slug: string, o: ViewR
         paragraph_id: para?.id ?? null, anchor: para ? paragraphAnchor(t.slug, para.id) : null, fact_id: null, timeline_id: Number(t.id), event_ts: iso(t.date), quote: t.summary.slice(0, QUOTE_CHARS) } }];
     }),
     ...visibleFacts.map((f): TimelineEvent => ({ event_ts: iso(f.event_ts)!, kind: 'fact', text: f.fact.slice(0, QUOTE_CHARS), status: f.superseded ? 'superseded' : f.ended ? 'ended' : 'active',
-      citation: { source_id: e.source_id, page_slug: f.source_markdown_slug, paragraph_id: null, anchor: null, fact_id: Number(f.id), timeline_id: null, event_ts: iso(f.event_ts), quote: f.fact.slice(0, QUOTE_CHARS) } })),
+      citation: { source_id: e.source_id, page_slug: f.cited_slug, paragraph_id: null, anchor: null, fact_id: Number(f.id), timeline_id: null, event_ts: iso(f.event_ts), quote: f.fact.slice(0, QUOTE_CHARS) } })),
   ];
   const order = (a: TimelineEvent, b: TimelineEvent) => a.event_ts.localeCompare(b.event_ts) || a.kind.localeCompare(b.kind)
     || (a.citation.timeline_id ?? a.citation.fact_id ?? 0) - (b.citation.timeline_id ?? b.citation.fact_id ?? 0);

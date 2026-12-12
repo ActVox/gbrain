@@ -41,6 +41,7 @@ async function readOpts(ctx: OperationContext, op: string, p: Record<string, unk
     sourceIds: scope.sourceIds ?? (scope.sourceId ? [scope.sourceId] : null),
     worldOnlyFacts: worldOnlyFacts(ctx.remote),
     excludePrivate: await resolveExcludePrivatePages(ctx.engine, ctx.remote),
+    requireSafeChunks: ctx.remote !== false, // ActVox fork patch: the safe-chunk fence search applies to remote reads (ops/context.ts)
     eligibility: await resolveReadEligibility(ctx), // ActVox fork patch: the token floor and trust.read_policy, as search applies them
     ...(fenced ? { pageAllowed: (slug: string) => !slugOutsideCallerFence(ctx, slug), allowedSlugLike } : {}),
   };
