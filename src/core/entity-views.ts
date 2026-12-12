@@ -25,6 +25,7 @@ import { ENDED_FACT_SQL } from './search/fact-relevance.ts';
 import { pageEligibleSql, projectionEligibleSql, rederiveHiddenSql } from './eligibility/sql.ts';
 import { requiresSafeChunks, safeChunksFilter, servedTextProjectionFilter } from './search/safe-chunks.ts';
 import type { ReadEligibility } from './eligibility/policy.ts';
+import { namesRegex, projectedHeadings, projectedLines, scanKept } from './actvox-projected-scan.ts';
 
 export const VIEWS_MAX_PAGES = 100;
 export const VIEWS_MAX_FACTS = 500;
@@ -124,24 +125,27 @@ async function resolveEntity(engine: BrainEngine, slug: string, o: ViewReadOpts)
 
 const viewEntity = (e: EntityRow): ViewEntity => ({ slug: e.slug, source_id: e.source_id, title: e.title, page: e.id !== null });
 
-/** The entity page and the newest pages that name it or link to it, readable by the caller. */
-async function entityPages(engine: BrainEngine, e: EntityRow, o: ViewReadOpts): Promise<Array<{ id: number; slug: string; body: string; event_ts: unknown }>> {
+/** The entity page and the newest pages that name it (in their projected text) or link to it, readable by the caller. */
+async function entityPages(engine: BrainEngine, e: EntityRow, o: ViewReadOpts): Promise<{ pages: Array<{ id: number; slug: string; body: string; event_ts: unknown }>; ceiling: boolean }> {
   const pattern = `\\m(${e.names.map(escapeRegex).join('|')})\\M`;
-  const rows = await engine.executeRaw<{ id: number; slug: string; body: string; event_ts: unknown }>(
-    `SELECT p.id, p.slug, p.compiled_truth AS body, COALESCE(p.effective_date, p.updated_at) AS event_ts FROM pages p
+  const named = namesRegex(e.names);
+  const { rows, ceiling } = await scanKept((lim, off) => engine.executeRaw<{ id: number; slug: string; body: string; event_ts: unknown; own: boolean; linked: boolean }>(
+    `SELECT p.id, p.slug, p.compiled_truth AS body, COALESCE(p.effective_date, p.updated_at) AS event_ts, p.slug = $2 AS own,
+       ($4::integer IS NOT NULL AND EXISTS (SELECT 1 FROM links l WHERE l.from_page_id = p.id AND l.to_page_id = $4::integer)) AS linked FROM pages p
      WHERE p.source_id = $1 AND p.body_storage = 'inline' AND ${readablePage('p')} ${pageGate('p', o)}
        AND ($5::text[] IS NULL OR p.slug LIKE ANY($5::text[]))
        AND (p.slug = $2 OR p.compiled_truth ~* $3
          OR ($4::integer IS NOT NULL AND EXISTS (SELECT 1 FROM links l WHERE l.from_page_id = p.id AND l.to_page_id = $4::integer)))
-     ORDER BY (p.slug = $2) DESC, COALESCE(p.effective_date, p.updated_at) DESC, p.id DESC LIMIT ${VIEWS_MAX_PAGES}`,
-    [e.source_id, e.slug, pattern, e.id, o.allowedSlugLike ?? null]);
-  return rows.filter(r => !o.pageAllowed || o.pageAllowed(r.slug));
+     ORDER BY (p.slug = $2) DESC, COALESCE(p.effective_date, p.updated_at) DESC, p.id DESC LIMIT $6 OFFSET $7`,
+    [e.source_id, e.slug, pattern, e.id, o.allowedSlugLike ?? null, lim, off]),
+    r => (!o.pageAllowed || o.pageAllowed(r.slug)) && (r.own || r.linked || projectedLines(r.body).some(l => named.test(l))), VIEWS_MAX_PAGES);
+  return { pages: rows.map(({ id, slug, body, event_ts }) => ({ id, slug, body, event_ts })), ceiling };
 }
 
 export async function entityConflicts(engine: BrainEngine, slug: string, o: ViewReadOpts & { limit?: number }): Promise<ConflictView> {
   const e = await resolveEntity(engine, slug, o);
   if (!e) return { found: false, entity: null, conflicts: [], scanned: { pages: 0, paragraphs: 0, facts: 0 }, truncated: false };
-  const pages = await entityPages(engine, e, o);
+  const { pages, ceiling: pageScanCeiling } = await entityPages(engine, e, o);
   const facts = await engine.executeRaw<{ id: string | number; fact: string; source_markdown_slug: string | null; cited_slug: string | null; dimension: string | null; value: string | null;
     claim_key: string | null; claim_value: number | null; event_ts: unknown }>(
     `SELECT f.id, f.fact, f.source_markdown_slug, ${citedProvenanceSql(o)}, f.dimension, f.value, ${claimKeySql('f')} AS claim_key, f.claim_value, COALESCE(f.valid_from, f.created_at) AS event_ts
@@ -189,7 +193,7 @@ export async function entityConflicts(engine: BrainEngine, slug: string, o: View
     .sort((a, b) => (b.values[0]!.newest_event_ts ?? '').localeCompare(a.values[0]!.newest_event_ts ?? '') || a.attribute.localeCompare(b.attribute));
   const limit = Math.min(Math.max(1, Math.trunc(o.limit ?? CONFLICTS_DEFAULT_LIMIT)), CONFLICTS_MAX_LIMIT);
   return { found: true, entity: viewEntity(e), conflicts: conflicts.slice(0, limit), scanned: { pages: pages.length, paragraphs, facts: visibleFacts.length },
-    truncated: conflicts.length > limit || pages.length >= VIEWS_MAX_PAGES || facts.length >= VIEWS_MAX_FACTS };
+    truncated: conflicts.length > limit || pages.length >= VIEWS_MAX_PAGES || pageScanCeiling || facts.length >= VIEWS_MAX_FACTS };
 }
 
 export async function entityTimeline(engine: BrainEngine, slug: string, o: ViewReadOpts & { limit?: number; after?: string; before?: string }): Promise<TimelineView> {
@@ -208,31 +212,36 @@ export async function entityTimeline(engine: BrainEngine, slug: string, o: ViewR
   const eventSlugSql = '(SELECT ep.slug FROM pages ep WHERE ep.id = t.event_page_id) AS event_slug';
   const sqlFence = o.allowedSlugLike ?? null;
   const directRowLimit = o.pageAllowed && !sqlFence ? headingRowLimit : limit + 1;
-  const timeline = await engine.executeRaw<{ id: number; date: unknown; summary: string; detail: string | null; slug: string; page_id: number; event_slug: string | null; direct: boolean; hp_capped: boolean }>(
-    `WITH heading_pages AS MATERIALIZED (
-       SELECT p.id FROM pages p
-       WHERE p.source_id = $1 AND p.slug <> $2 AND p.body_storage = 'inline'
-         AND ${readablePage('p')} ${pageGate('p', o)} ${slugFenceSql}
-         AND EXISTS (SELECT 1 FROM timeline_entries t WHERE t.page_id = p.id AND ${timelineFilter})
-         AND (p.compiled_truth ~* $6 OR COALESCE(p.timeline, '') ~* $6)
-       ORDER BY p.updated_at DESC, p.id DESC LIMIT ${VIEWS_MAX_PAGES + 1}
-     ),
+  // ActVox fork patch: a heading page must name the entity in a heading of its projected text (see entityPages).
+  const named = namesRegex(e.names);
+  const headingScan = await scanKept((lim, off) => engine.executeRaw<{ id: number; slug: string; body: string | null; tl: string | null }>(
+    `SELECT p.id, p.slug, p.compiled_truth AS body, p.timeline AS tl FROM pages p
+     WHERE p.source_id = $1 AND p.slug <> $2 AND p.body_storage = 'inline'
+       AND ${readablePage('p')} ${pageGate('p', o)} ${slugFenceSql}
+       AND EXISTS (SELECT 1 FROM timeline_entries t WHERE t.page_id = p.id AND ${timelineFilter})
+       AND (p.compiled_truth ~* $3 OR COALESCE(p.timeline, '') ~* $6)
+     ORDER BY p.updated_at DESC, p.id DESC LIMIT $9 OFFSET $10`,
+    [e.source_id, e.slug, headingPattern, o.after ?? null, o.before ?? null, headingPattern, sqlFence, o.sourceIds, lim, off]),
+    r => [...projectedHeadings(r.body), ...projectedHeadings(r.tl)].some(h => named.test(h)), VIEWS_MAX_PAGES + 1);
+  const headingPageIds = headingScan.rows.slice(0, VIEWS_MAX_PAGES).map(r => Number(r.id));
+  const hpCapped = headingScan.rows.length > VIEWS_MAX_PAGES || headingScan.ceiling;
+  const timeline = await engine.executeRaw<{ id: number; date: unknown; summary: string; detail: string | null; slug: string; page_id: number; event_slug: string | null; direct: boolean }>(
+    `WITH heading_pages AS MATERIALIZED (SELECT unnest($6::integer[]) AS id),
      direct_rows AS (
-       SELECT t.id, t.date, t.summary, t.detail, p.slug, p.id AS page_id, ${eventSlugSql}, true AS direct, false AS hp_capped
+       SELECT t.id, t.date, t.summary, t.detail, p.slug, p.id AS page_id, ${eventSlugSql}, true AS direct
        FROM timeline_entries t JOIN pages p ON p.id = t.page_id
        WHERE p.source_id = $1 AND ${readablePage('p')} ${pageGate('p', o)} ${slugFenceSql} AND ${timelineFilter}
          AND (p.slug = $2 OR t.summary ~* $3 OR t.detail ~* $3)
        ORDER BY t.date DESC, t.id DESC LIMIT ${directRowLimit}
      ),
      heading_rows AS (
-       SELECT t.id, t.date, t.summary, t.detail, p.slug, p.id AS page_id, ${eventSlugSql}, false AS direct,
-         ((SELECT count(*) FROM heading_pages) > ${VIEWS_MAX_PAGES}) AS hp_capped
+       SELECT t.id, t.date, t.summary, t.detail, p.slug, p.id AS page_id, ${eventSlugSql}, false AS direct
        FROM timeline_entries t JOIN pages p ON p.id = t.page_id
-       WHERE t.page_id IN (SELECT id FROM heading_pages LIMIT ${VIEWS_MAX_PAGES}) AND ${timelineFilter}
+       WHERE t.page_id IN (SELECT id FROM heading_pages) AND ${timelineFilter}
        ORDER BY t.date DESC, t.id DESC LIMIT ${headingRowLimit}
      )
      SELECT * FROM direct_rows UNION ALL SELECT * FROM heading_rows`,
-    [e.source_id, e.slug, pattern, o.after ?? null, o.before ?? null, headingPattern, sqlFence, o.sourceIds]);
+    [e.source_id, e.slug, pattern, o.after ?? null, o.before ?? null, headingPageIds, sqlFence, o.sourceIds]);
   const factRowLimit = o.pageAllowed && !sqlFence ? VIEWS_MAX_FACTS : limit + 1;
   const facts = await engine.executeRaw<{ id: string | number; fact: string; source_markdown_slug: string | null; cited_slug: string | null; origin_slug: string | null; event_ts: unknown; superseded: boolean; ended: boolean }>(
     `SELECT f.id, f.fact, f.source_markdown_slug, ${citedProvenanceSql(o)},
@@ -247,7 +256,7 @@ export async function entityTimeline(engine: BrainEngine, slug: string, o: ViewR
   const allowedTimeline = timeline.filter(t => !o.pageAllowed || (o.pageAllowed(t.slug) && (!t.event_slug || o.pageAllowed(t.event_slug))));
   const directCount = allowedTimeline.filter(t => t.direct).length;
   const headingCount = allowedTimeline.length - directCount;
-  const headingPagesCapped = (!o.pageAllowed || sqlFence !== null) && allowedTimeline.some(t => t.hp_capped);
+  const headingPagesCapped = (!o.pageAllowed || sqlFence !== null) && hpCapped && allowedTimeline.some(t => !t.direct);
   const deduped = new Map<number, typeof allowedTimeline[number]>();
   for (const t of allowedTimeline) {
     const id = Number(t.id);

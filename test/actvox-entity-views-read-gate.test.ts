@@ -8,6 +8,8 @@
  * The page gate also carries search's served-text projection check (a page whose projection is not served) and, for
  * remote callers, the safe-chunk fence (a page chunked before SAFE_FENCE_CHUNKER_VERSION). A fact citation names its
  * provenance page only when that page passes the page gate, as the search facts arm names a page only when readable.
+ * Candidate pages are picked on the projected text (protected facts and takes fences blanked), as search chunks strip
+ * those blocks before matching, so a mention only inside a private block never moves scanned counts or a scan limit.
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
@@ -258,4 +260,59 @@ describe('ActVox fork patch: entity views read gate', () => {
     expect(cites.map(c => c.page_slug)).toContain('notes/open-provenance');
     expect(cites.some(c => c.page_slug === null)).toBe(true);
   }, 60_000);
+  const takesFence = (claim: string) => ['<!--- gbrain:takes:begin -->', '| # | claim | kind | who | weight | since | source |',
+    '|---|---|---|---|---|---|---|', `| 1 | ${claim} | take | alice-example | 0.8 | 2026-04 | note |`, '<!--- gbrain:takes:end -->'].join('\n');
+  /** Appends `text` to a page body and marks the new projection served, as the projection worker would. */
+  async function appendBody(e: BrainEngine, id: number, text: string): Promise<void> {
+    await e.executeRaw(`UPDATE pages SET compiled_truth = compiled_truth || E'\n\n' || $2 WHERE id = $1`, [id, text]);
+    await e.executeRaw('UPDATE pages SET text_projection_revision = knowledge_revision WHERE id = $1', [id]);
+  }
+  /** Copies page `id` `n` times as `<prefix>-<i>` (every stored column but id and slug), with one timeline row each when asked. */
+  async function clonePage(e: BrainEngine, id: number, prefix: string, n: number, timelineSummary?: string): Promise<void> {
+    const cols = (await e.executeRaw<{ column_name: string }>(`SELECT column_name FROM information_schema.columns WHERE table_name = 'pages'
+      AND table_schema = current_schema() AND is_generated = 'NEVER' AND is_identity = 'NO' AND COALESCE(column_default, '') NOT LIKE 'nextval%'
+      AND column_name NOT IN ('id', 'slug')`)).map(r => `"${r.column_name}"`).join(', ');
+    await e.executeRaw(`INSERT INTO pages (slug, ${cols}) SELECT $2 || '-' || g, ${cols} FROM pages, generate_series(1, $3::integer) g WHERE id = $1`, [id, prefix, n]);
+    if (timelineSummary) {
+      await e.executeRaw(`INSERT INTO timeline_entries (page_id, date, source, summary, detail) SELECT p.id, '2026-05-01', 'test', $2, '' FROM pages p
+        WHERE p.source_id = (SELECT source_id FROM pages WHERE id = $1) AND p.slug LIKE $3`, [id, timelineSummary, `${prefix}-%`]);
+    }
+  }
+
+  test('a mention only inside a takes fence never changes conflict candidates or scanned counts', async () => {
+    const { sourceId } = await seed(engine, 'notes/acme-example-open-extra', 'Braga');
+    const before = await views(localCtx(engine, sourceId));
+    await putPage(engine, sourceId, 'notes/weather-zq', page('note', 'Weather', 'Weather notes for the week.', 'date: 2026-05-01\n'));
+    const weatherId = await pageId(engine, sourceId, 'notes/weather-zq');
+    await appendBody(engine, weatherId, takesFence('Acme example builds widgets in Faro'));
+    const after = await views(localCtx(engine, sourceId));
+    expect(after.values).toEqual(before.values);
+    expect(after.conflicts.scanned).toEqual(before.conflicts.scanned);
+    expect(JSON.stringify(after.conflicts)).not.toContain('Faro');
+    expect(JSON.stringify(after.conflicts)).not.toContain('weather-zq');
+  }, 60_000);
+
+  test('pages that name the entity only inside a takes fence never push a visible page out of the scan limit', async () => {
+    const { sourceId } = await seed(engine, 'notes/acme-example-limit-extra', 'Braga');
+    await putPage(engine, sourceId, 'notes/private-mention', page('note', 'Private mention', 'Weather notes for the week.', 'date: 2026-05-01\n'));
+    const privateId = await pageId(engine, sourceId, 'notes/private-mention');
+    await appendBody(engine, privateId, takesFence('Acme example builds widgets in Faro'));
+    await clonePage(engine, privateId, 'notes/private-mention', 100);
+    const read = await views(localCtx(engine, sourceId));
+    expect(read.values).toEqual(['Braga', 'Lisbon', 'Porto']);
+    expect(read.conflicts.scanned.pages).toBe(3);
+    expect(read.conflicts.truncated).toBe(false);
+  }, 120_000);
+
+  test('pages whose only entity heading is inside a takes fence never cap the timeline heading scan', async () => {
+    const { sourceId } = await seed(engine, 'notes/acme-example-heading-extra', 'Braga');
+    await putPage(engine, sourceId, 'notes/private-heading', page('note', 'Private heading', 'Weather notes for the week.', 'date: 2026-05-01\n'));
+    const privateId = await pageId(engine, sourceId, 'notes/private-heading');
+    await appendBody(engine, privateId, ['<!--- gbrain:takes:begin -->', '## Acme example', 'Opened a plant.', '<!--- gbrain:takes:end -->'].join('\n'));
+    await clonePage(engine, privateId, 'notes/private-heading', 101, 'Opened a plant');
+    const read = await views(localCtx(engine, sourceId));
+    expect(read.timeline.truncated).toBe(false);
+    expect(read.timelineText).toContain('Porto');
+    expect(read.timelineText).not.toContain('private-heading');
+  }, 120_000);
 });
