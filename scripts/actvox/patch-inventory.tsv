@@ -65,7 +65,7 @@ src/commands/schema.ts	code	5	review
 src/commands/serve-http-oauth.ts	code	10	review	
 src/commands/serve-http.ts	code	3	review	
 src/core/db-lock.ts	code	43	review	
-src/core/entity-views.ts	code	17	review (upstream candidate)	v0.60.837.0: find_conflicts/entity_timeline page gate = search gate (needs_rederive, archived source, read floor) + floor on facts/timeline rows
+src/core/entity-views.ts	code	36	review (upstream candidate)	v0.60.837.0: find_conflicts/entity_timeline page gate = search gate (needs_rederive, archived source, read floor) + floor on facts/timeline rows; archived-source check on facts; timeline event page passes the page gate and caller scope
 src/core/ops/views.ts	code	2	review (upstream candidate)	v0.60.837.0: passes resolveReadEligibility(ctx) to the entity views
 src/core/minions/handlers/extract.ts	code	22	proposed upstream issue garrytan/gbrain#5904	
 src/core/minions/supervisor.ts	code	19	review	

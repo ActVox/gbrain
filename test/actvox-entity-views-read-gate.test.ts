@@ -3,6 +3,8 @@
  * (search/sql-ranking.ts buildVisibilityClause): a page marked in needs_rederive, a page below the caller's read floor
  * (token floor or trust.read_policy=filter) and a page in an archived source never contribute, while a visible page
  * still does. Before the patch both views used a weaker gate, so a client could read text from pages search hides.
+ * Facts in an archived source never resolve or contribute, and a timeline row whose event page fails that page gate,
+ * or a timeline row below the floor, never contributes.
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
@@ -108,5 +110,80 @@ describe('ActVox fork patch: entity views read gate', () => {
     const archived = await views(localCtx(engine, sourceId));
     expect(archived.conflicts).toMatchObject({ found: false, conflicts: [] });
     expect(archived.timeline).toMatchObject({ found: false, events: [] });
+  }, 60_000);
+  test('facts in an archived source never resolve the entity or reach either view', async () => {
+    const sourceId = await newSource(engine);
+    const slug = 'companies/factonly-example';
+    for (const [city, day] of [['Lisbon', '2026-01-05'], ['Porto', '2026-02-05']] as const) {
+      await engine.executeRaw(`INSERT INTO facts (source_id, entity_slug, fact, kind, source, visibility, confidence, valid_from)
+        VALUES ($1, $2, $3, 'fact', 'test', 'world', 1, $4::date)`, [sourceId, slug, `Factonly example builds widgets in ${city}`, day]);
+    }
+    const read = async () => {
+      const ctx = localCtx(engine, sourceId);
+      const conflicts = await operationsByName.find_conflicts!.handler(ctx, { slug }) as Record<string, any>;
+      const timeline = await operationsByName.entity_timeline!.handler(ctx, { slug }) as Record<string, any>;
+      return { conflicts, timeline, text: JSON.stringify([conflicts, timeline]) };
+    };
+    const live = await read();
+    expect(live.conflicts.found).toBe(true);
+    expect(live.timeline.found).toBe(true);
+    expect(live.text).toContain('Porto');
+
+    await engine.executeRaw('UPDATE sources SET archived = true WHERE id = $1', [sourceId]);
+    const archived = await read();
+    expect(archived.conflicts).toMatchObject({ found: false, conflicts: [] });
+    expect(archived.timeline).toMatchObject({ found: false, events: [] });
+    expect(archived.text).not.toContain('Lisbon');
+    expect(archived.text).not.toContain('Porto');
+  }, 60_000);
+
+  test('a timeline row whose event page fails the page gate never contributes', async () => {
+    const { sourceId } = await seed(engine, 'notes/acme-example-event-host', 'Leiria');
+    const hostId = await pageId(engine, sourceId, 'notes/acme-example-press');
+    const otherSource = await newSource(engine);
+    const events: Array<[string, string, string]> = [
+      [sourceId, 'events/floor-event', 'Coimbra'],
+      [sourceId, 'events/deleted-event', 'Aveiro'],
+      [sourceId, 'events/quarantined-event', 'Viseu'],
+      [otherSource, 'events/archived-event', 'Tomar'],
+    ];
+    const ids: Record<string, number> = {};
+    for (const [src, slug, city] of events) {
+      await putPage(engine, src, slug, page('note', `Event ${city}`, `Signing details for ${city}.`, 'date: 2026-05-01\n'));
+      ids[city] = await pageId(engine, src, slug);
+      await engine.executeRaw(`INSERT INTO timeline_entries (page_id, date, source, summary, detail, event_page_id) VALUES ($1, '2026-05-01', 'test', $2, '', $3)`,
+        [hostId, `Acme example signed the ${city} deal`, ids[city]]);
+    }
+    // Both sources in scope: every event row shows. Home source only: the row whose event page is out of scope drops.
+    const bothCtx = { ...localCtx(engine, sourceId), auth: { allowedSources: [sourceId, otherSource] } } as never;
+    const open = await views(bothCtx);
+    for (const city of ['Coimbra', 'Aveiro', 'Viseu', 'Tomar']) expect(open.timelineText).toContain(city);
+    const homeOnly = await views(localCtx(engine, sourceId));
+    expect(homeOnly.timelineText).toContain('Coimbra');
+    expect(homeOnly.timelineText).not.toContain('Tomar');
+
+    await engine.executeRaw(`UPDATE pages SET trust_tier = 'external_untrusted' WHERE id = $1`, [ids.Coimbra]);
+    await engine.executeRaw('UPDATE pages SET deleted_at = now() WHERE id = $1', [ids.Aveiro]);
+    await engine.executeRaw(`UPDATE pages SET frontmatter = COALESCE(frontmatter, '{}'::jsonb) || '{"quarantine": true}'::jsonb WHERE id = $1`, [ids.Viseu]);
+    await engine.executeRaw('UPDATE sources SET archived = true WHERE id = $1', [otherSource]);
+    const floored = await views({ ...localCtx(engine, sourceId), auth: { allowedSources: [sourceId, otherSource], minTrust: 'unknown' } } as never);
+    for (const city of ['Coimbra', 'Aveiro', 'Viseu', 'Tomar']) expect(floored.timelineText).not.toContain(city);
+    expect(floored.timelineText).toContain('Porto');
+    const unfloored = await views(bothCtx);
+    expect(unfloored.timelineText).toContain('Coimbra');
+    for (const city of ['Aveiro', 'Viseu', 'Tomar']) expect(unfloored.timelineText).not.toContain(city);
+  }, 60_000);
+
+  test('a timeline row below the floor never contributes; its page still does', async () => {
+    const { sourceId } = await seed(engine, 'notes/acme-example-row-floor', 'Lagos');
+    const hostId = await pageId(engine, sourceId, 'notes/acme-example-press');
+    // The insert trigger stamps the writer's tier; an update that changes only trust_tier keeps the lowered tier.
+    const [row] = await engine.executeRaw<{ id: number }>(`INSERT INTO timeline_entries (page_id, date, source, summary, detail) VALUES ($1, '2026-06-01', 'test', 'Acme example closed the Tavira office', '') RETURNING id`, [hostId]);
+    await engine.executeRaw(`UPDATE timeline_entries SET trust_tier = 'external_untrusted' WHERE id = $1`, [row!.id]);
+    const open = await views(localCtx(engine, sourceId));
+    expect(open.timelineText).toContain('Tavira');
+    const floored = await views({ ...localCtx(engine, sourceId), auth: { minTrust: 'unknown' } } as never);
+    expect(floored.timelineText).not.toContain('Tavira');
+    expect(floored.timelineText).toContain('Porto');
   }, 60_000);
 });

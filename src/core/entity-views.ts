@@ -80,9 +80,11 @@ interface EntityRow { id: number | null; slug: string; source_id: string; title:
 const escapeRegex = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const iso = (v: unknown): string | null => (v === null || v === undefined ? null : new Date(v as string).toISOString());
 // ActVox fork patch: the page gate of search (buildVisibilityClause): needs_rederive marks, archived sources and the read floor.
-const pageGate = (a: string, o: ViewReadOpts) => `AND ${rederiveHiddenSql('pages', a)} AND NOT EXISTS (SELECT 1 FROM sources ev_src WHERE ev_src.id = ${a}.source_id AND ev_src.archived)
+const liveSourceSql = (a: string) => `NOT EXISTS (SELECT 1 FROM sources ev_src WHERE ev_src.id = ${a}.source_id AND ev_src.archived)`;
+const pageGate = (a: string, o: ViewReadOpts) => `AND ${rederiveHiddenSql('pages', a)} AND ${liveSourceSql(a)}
   AND ${pageEligibleSql(a, o.eligibility)} ${o.excludePrivate ? `AND ${privatePagesFilterForCaller(a)}` : ''}`;
-const factGate = (a: string, o: ViewReadOpts) => `${o.worldOnlyFacts ? `AND ${a}.visibility = 'world'` : ''} ${o.excludePrivate ? `AND ${privateFactFilterForReader(a)}` : ''}`;
+// ActVox fork patch: a fact in an archived source never contributes, as search's live-source check (read-policy-sql.ts).
+const factGate = (a: string, o: ViewReadOpts) => `AND ${liveSourceSql(a)} ${o.worldOnlyFacts ? `AND ${a}.visibility = 'world'` : ''} ${o.excludePrivate ? `AND ${privateFactFilterForReader(a)}` : ''}`;
 const factAllowed = (f: { source_markdown_slug: string | null }, o: ViewReadOpts) => !o.pageAllowed || !f.source_markdown_slug || o.pageAllowed(f.source_markdown_slug);
 const readablePage = (a: string) => `${a}.deleted_at IS NULL AND ${a}.type NOT IN ('question', 'synthesis') AND NOT (${a}.frontmatter ? '${PINNED_QUESTION_MARKER}') AND ${quarantineFilterFragment(a)}`;
 
@@ -186,11 +188,16 @@ export async function entityTimeline(engine: BrainEngine, slug: string, o: ViewR
   const headingRowLimit = Math.max(limit + 1, VIEWS_MAX_FACTS);
   const pattern = `\\m(${e.names.map(escapeRegex).join('|')})\\M`;
   const headingPattern = `(^|\\n)[ \\t]{0,3}#{1,6}[ \\t]+[^\\n]*${pattern}`;
-  const timelineFilter = `${projectionEligibleSql('timeline_entries', 't', o.eligibility)} ${o.excludePrivate ? `AND ${privateTimelineEventFilterForCaller('t')}` : ''} AND ($4::date IS NULL OR t.date >= $4::date) AND ($5::date IS NULL OR t.date <= $5::date)`;
+  // ActVox fork patch: a row's event page passes the same page gate as its own page (deleted, quarantine, rederive, archived
+  // source, read floor, privacy) and the caller's source scope and slug fence, or the row is dropped.
+  const eventPageSql = `(t.event_page_id IS NULL OR EXISTS (SELECT 1 FROM pages ep WHERE ep.id = t.event_page_id AND ${readablePage('ep')} ${pageGate('ep', o)}
+    AND ($8::text[] IS NULL OR ep.source_id = ANY($8::text[])) AND ($7::text[] IS NULL OR ep.slug LIKE ANY($7::text[]))))`;
+  const timelineFilter = `${projectionEligibleSql('timeline_entries', 't', o.eligibility)} ${o.excludePrivate ? `AND ${privateTimelineEventFilterForCaller('t')}` : ''} AND ${eventPageSql} AND ($4::date IS NULL OR t.date >= $4::date) AND ($5::date IS NULL OR t.date <= $5::date)`;
   const slugFenceSql = 'AND ($7::text[] IS NULL OR p.slug LIKE ANY($7::text[]))';
+  const eventSlugSql = '(SELECT ep.slug FROM pages ep WHERE ep.id = t.event_page_id) AS event_slug';
   const sqlFence = o.allowedSlugLike ?? null;
   const directRowLimit = o.pageAllowed && !sqlFence ? headingRowLimit : limit + 1;
-  const timeline = await engine.executeRaw<{ id: number; date: unknown; summary: string; detail: string | null; slug: string; page_id: number; direct: boolean; hp_capped: boolean }>(
+  const timeline = await engine.executeRaw<{ id: number; date: unknown; summary: string; detail: string | null; slug: string; page_id: number; event_slug: string | null; direct: boolean; hp_capped: boolean }>(
     `WITH heading_pages AS MATERIALIZED (
        SELECT p.id FROM pages p
        WHERE p.source_id = $1 AND p.slug <> $2 AND p.body_storage = 'inline'
@@ -200,21 +207,21 @@ export async function entityTimeline(engine: BrainEngine, slug: string, o: ViewR
        ORDER BY p.updated_at DESC, p.id DESC LIMIT ${VIEWS_MAX_PAGES + 1}
      ),
      direct_rows AS (
-       SELECT t.id, t.date, t.summary, t.detail, p.slug, p.id AS page_id, true AS direct, false AS hp_capped
+       SELECT t.id, t.date, t.summary, t.detail, p.slug, p.id AS page_id, ${eventSlugSql}, true AS direct, false AS hp_capped
        FROM timeline_entries t JOIN pages p ON p.id = t.page_id
        WHERE p.source_id = $1 AND ${readablePage('p')} ${pageGate('p', o)} ${slugFenceSql} AND ${timelineFilter}
          AND (p.slug = $2 OR t.summary ~* $3 OR t.detail ~* $3)
        ORDER BY t.date DESC, t.id DESC LIMIT ${directRowLimit}
      ),
      heading_rows AS (
-       SELECT t.id, t.date, t.summary, t.detail, p.slug, p.id AS page_id, false AS direct,
+       SELECT t.id, t.date, t.summary, t.detail, p.slug, p.id AS page_id, ${eventSlugSql}, false AS direct,
          ((SELECT count(*) FROM heading_pages) > ${VIEWS_MAX_PAGES}) AS hp_capped
        FROM timeline_entries t JOIN pages p ON p.id = t.page_id
        WHERE t.page_id IN (SELECT id FROM heading_pages LIMIT ${VIEWS_MAX_PAGES}) AND ${timelineFilter}
        ORDER BY t.date DESC, t.id DESC LIMIT ${headingRowLimit}
      )
      SELECT * FROM direct_rows UNION ALL SELECT * FROM heading_rows`,
-    [e.source_id, e.slug, pattern, o.after ?? null, o.before ?? null, headingPattern, sqlFence]);
+    [e.source_id, e.slug, pattern, o.after ?? null, o.before ?? null, headingPattern, sqlFence, o.sourceIds]);
   const factRowLimit = o.pageAllowed && !sqlFence ? VIEWS_MAX_FACTS : limit + 1;
   const facts = await engine.executeRaw<{ id: string | number; fact: string; source_markdown_slug: string | null; origin_slug: string | null; event_ts: unknown; superseded: boolean; ended: boolean }>(
     `SELECT f.id, f.fact, f.source_markdown_slug,
@@ -226,7 +233,7 @@ export async function entityTimeline(engine: BrainEngine, slug: string, o: ViewR
        AND ($3::date IS NULL OR f.valid_from >= $3::date) AND ($4::date IS NULL OR f.valid_from < ($4::date + 1))
      ORDER BY f.valid_from DESC, f.id DESC LIMIT ${factRowLimit}`, [e.source_id, e.slug, o.after ?? null, o.before ?? null, sqlFence]);
   const visibleFacts = facts.filter(f => factAllowed({ source_markdown_slug: f.origin_slug }, o));
-  const allowedTimeline = timeline.filter(t => !o.pageAllowed || o.pageAllowed(t.slug));
+  const allowedTimeline = timeline.filter(t => !o.pageAllowed || (o.pageAllowed(t.slug) && (!t.event_slug || o.pageAllowed(t.event_slug))));
   const directCount = allowedTimeline.filter(t => t.direct).length;
   const headingCount = allowedTimeline.length - directCount;
   const headingPagesCapped = (!o.pageAllowed || sqlFence !== null) && allowedTimeline.some(t => t.hp_capped);
