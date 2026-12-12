@@ -97,7 +97,7 @@ test/serve-http-route-golden.test.ts	test	9	with its code patch
 test/serve-http-route-runtime-golden.test.ts	test	14	with its code patch	
 test/tool-catalog.test.ts	test	2	with its code patch	
 .github/actionlint.yaml	ci	9	no (ActVox runner/CI policy)	
-.github/workflows/e2e.yml	ci	38	no (ActVox runner/CI policy)	runner labels only; paid opt-in dropped at v0.60.428.0 (upstream #5903 GBRAIN_PAID_LANES)
+.github/workflows/e2e.yml	ci	40	no (ActVox runner/CI policy)	runner labels only; paid opt-in dropped at v0.60.428.0 (upstream #5903 GBRAIN_PAID_LANES); +2 at v0.60.837.0 for save-shard-weights
 .github/workflows/heavy-tests.yml	ci	14	no (ActVox runner/CI policy)	runner labels only; paid opt-in dropped at v0.60.428.0 (upstream #5903 GBRAIN_PAID_LANES)
 .github/workflows/native-locks.yml	ci	8	no (ActVox runner/CI policy)	
 .github/workflows/persistence-validation.yml	ci	20	no (ActVox runner/CI policy)	runner labels only (+4 at v0.60.837.0: new upstream pg-arms weight jobs)
