@@ -39,7 +39,7 @@ env:
 jobs:
   rust-addon-required:
     name: rust-addon-required
-    runs-on: ubicloud-standard-4-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     services:
       postgres:

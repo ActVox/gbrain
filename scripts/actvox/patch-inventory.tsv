@@ -97,30 +97,19 @@ test/serve-http-route-golden.test.ts	test	9	with its code patch
 test/serve-http-route-runtime-golden.test.ts	test	14	with its code patch	
 test/tool-catalog.test.ts	test	2	with its code patch	
 .github/actionlint.yaml	ci	9	no (ActVox runner/CI policy)	
-.github/workflows/actionlint.yml	ci	2	no (ActVox runner/CI policy)	
 .github/workflows/e2e.yml	ci	38	no (ActVox runner/CI policy)	runner labels only; paid opt-in dropped at v0.60.428.0 (upstream #5903 GBRAIN_PAID_LANES)
 .github/workflows/heavy-tests.yml	ci	14	no (ActVox runner/CI policy)	runner labels only; paid opt-in dropped at v0.60.428.0 (upstream #5903 GBRAIN_PAID_LANES)
 .github/workflows/native-locks.yml	ci	8	no (ActVox runner/CI policy)	
-.github/workflows/persistence-validation.yml	ci	16	no (ActVox runner/CI policy)	
+.github/workflows/persistence-validation.yml	ci	20	no (ActVox runner/CI policy)	runner labels only (+4 at v0.60.837.0: new upstream pg-arms weight jobs)
 .github/workflows/semgrep.yml	ci	30	no (fork integration baseline selector)	
-.github/workflows/test.yml	ci	46	no (ActVox runner/CI policy)	runner labels only (security matrix rewrite dropped at v0.60.428.0: the label swap routes ubuntu-latest to ubuntu-24.04)
-.github/workflows/ci-health.yml	ci	2	no (ActVox runner/CI policy)	runner labels only
-.github/workflows/convergence-nightly.yml	ci	4	no (ActVox runner/CI policy)	runner labels only
-.github/workflows/fix-wave-closeout.yml	ci	2	no (ActVox runner/CI policy)	runner labels only
-.github/workflows/fix-wave-gate.yml	ci	4	no (ActVox runner/CI policy)	runner labels only
-.github/workflows/full-ci.yml	ci	2	no (ActVox runner/CI policy)	runner labels only
+.github/workflows/test.yml	ci	50	no (ActVox runner/CI policy)	runner labels only (security matrix rewrite dropped at v0.60.428.0: the label swap routes ubuntu-latest to ubuntu-24.04)
 .github/workflows/production-soak.yml	ci	4	no (ActVox runner/CI policy)	runner labels only
 .github/workflows/scale-tier.yml	ci	6	no (ActVox runner/CI policy)	runner labels only
 .github/workflows/stress.yml	ci	6	no (ActVox runner/CI policy)	runner labels only
-.github/workflows/openclaw-skill-resolver-bench.yml	ci	2	no (ActVox runner/CI policy)	runner labels only
-.github/workflows/rust-engine.yml	ci	12	no (ActVox runner/CI policy)	runner labels only
-.github/workflows/vorflux-notify.yml	ci	4	no (ActVox runner/CI policy)	runner labels only
 .github/workflows/sync-freshness-gate.yml	ci	2	no (ActVox runner/CI policy)	runner labels only
-.github/workflows/tla-spec.yml	ci	6	no (ActVox runner/CI policy)	runner labels only
-.github/workflows/harness-check.yml	ci	2	no (ActVox runner/CI policy)	runner labels only (new upstream workflow at v0.60.715.0)
-.github/workflows/skill-resolver-bench.yml	ci	2	no (ActVox runner/CI policy)	runner labels only (new upstream workflow at v0.60.715.0)
-.github/workflows/upgrade-matrix.yml	ci	8	no (ActVox runner/CI policy)	runner labels only (new upstream workflow at v0.60.715.0)
 .github/workflows/nightly-watch.yml	ci	5	no (ActVox runner/CI policy)	runner labels + Upstream Watcher in workflow_run.workflows
+.github/workflows/rust-addon-required.yml	ci	2	no (ActVox runner/CI policy)	runner labels only (new upstream workflow at v0.60.837.0)
+.github/workflows/engine-pregate-nightly.yml	ci	2	no (ActVox runner/CI policy)	runner labels only (new upstream workflow at v0.60.837.0)
 scripts/run-heavy.sh	ci	7	no (ActVox runner/CI policy)	
 docs/TESTING.md	docs	70	review	
 docs/architecture/key-files/commands-5.md	docs	2	review	
@@ -132,5 +121,5 @@ admin/src/main.tsx	brand	1	no (ActVox dashboard brand)
 admin/src/pages/Dashboard.tsx	brand	193	no (ActVox dashboard brand)	
 scripts/check-tool-catalog-fresh.sh	tooling	2	review	
 scripts/generate-tool-catalog.ts	tooling	5	review	
-scripts/llms-config.ts	tooling	6	review	ActVox repo URLs; llms-full budget +1000 for the fork CLAUDE.md paragraph (upstream bundle is 799964 of 800000 bytes at v0.60.428.0)
+scripts/llms-config.ts	tooling	10	review	ActVox repo URLs; llms-full budget +1000 for the fork CLAUDE.md paragraph (upstream bundle is 799964 of 800000 bytes at v0.60.428.0); v0.60.837.0: upstream INSTALL_RAW_BASE (stable) default replaced by ActVox master, its import and comment dropped
 scripts/check-key-files-current-state.sh	tooling	4	no (ActVox: CLAUDE.md cap +1000 for the fork paragraph; re-check after each integration)	
