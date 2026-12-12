@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 import { buildLlmsFiles, INTERNAL_ARTIFACT_PREFIXES, isInternalArtifactPath } from "../scripts/build-llms";
 import { PROJECT, SECTIONS, FULL_SIZE_BUDGET } from "../scripts/llms-config";
-import { INSTALL_PIN, INSTALL_RAW_BASE } from "../src/core/install-ref";
+import { INSTALL_PIN } from "../src/core/install-ref";
 
 const repoRoot = join(import.meta.dir, "..");
 
@@ -163,7 +163,7 @@ describe("CLAUDE.md restructure content contracts", () => {
   test("llms.txt uses the stable raw base URL and current README positioning", () => {
     const { llmsTxt } = buildLlmsFiles();
     if (!process.env.LLMS_REPO_BASE) {
-      expect(PROJECT.rawBaseUrl).toBe(INSTALL_RAW_BASE);
+      expect(PROJECT.rawBaseUrl).toBe("https://raw.githubusercontent.com/ActVox/gbrain/master"); // ActVox fork: scripts/llms-config.ts
       expect(llmsTxt).not.toContain("https://raw.githubusercontent.com/garrytan/gbrain/master/");
     }
     expect(llmsTxt).toContain("shared, cited memory over plain Markdown");

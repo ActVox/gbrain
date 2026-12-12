@@ -332,12 +332,14 @@ test/register-client-source-normalize.test.ts	register-client route wiring (stru
 test/reindex-code-recovery.test.ts	CLI help line (#3970 surface 1)	1	source-surface-helper
 test/relay-v2-native-drivers.test.ts	Relay v2 PR 4 — DriverRegistry, End-to-End Worker Daemon, Polish & Security Guards	7	readFileSync
 test/release-mldsa65.test.ts	scripts/release-keygen-mldsa65.ts & scripts/release-sign-mldsa65.ts	2	readFileSync
+test/release-workflow.test.ts	forbid-atx-hub-pr-base.yml expression boundary	1	readFileSync
 test/release-workflow.test.ts	production soak cadence and sizing (GST-5050 / R148)	3	readFileSync
 test/release-workflow.test.ts	release.yml addon_dry_run publishes nothing	4	readFileSync
 test/release-workflow.test.ts	release.yml publish-template skip is visible (D-10)	1	readFileSync
 test/release-workflow.test.ts	release.yml ↔ ML-DSA-65 offline release signing (GST-5003)	4	readFileSync
 test/release-workflow.test.ts	release.yml ↔ binary-self-update asset contract	14	readFileSync
 test/release-workflow.test.ts	release.yml ↔ gbrain engine install rust	3	readFileSync
+test/release-workflow.test.ts	semgrep.yml differential baseline contract	2	readFileSync
 test/release-workflow.test.ts	which release GitHub calls Latest	3	readFileSync
 test/remediation-command-resolution.test.ts	#3697 — remediation text resolves against the live CLI surface	5	readFileSync
 test/reranker-default-seam.test.ts	DEFAULT_RERANKER_MODEL seam (#3657, flipped v0.48.2)	3	readFileSync
@@ -351,6 +353,9 @@ test/rust-engine-store-boundaries.test.ts	check-store-boundaries.mjs	74	readFile
 test/schema-bootstrap-coverage.test.ts	(file-level)	15	source-surface-helper
 test/schema-pack-unify-types-handler.test.ts	#1575 unify-types worker dry-run default	1	source-surface-helper
 test/schema-pack/suggest.test.ts	runSuggest — source-text contract (structural)	1	readFileSync
+test/scripts/actvox-check-delta.test.ts	fork-delta ratchet	6	readFileSync
+test/scripts/actvox-create-upstream-pr.test.ts	create-upstream-pr.sh integrates in an isolated worktree	4	readFileSync
+test/scripts/actvox-resolve-upstream-merge.test.ts	resolveMerge on a real conflicted merge	1	readFileSync
 test/scripts/build-lookup-table.test.ts	build-lookup-table	2	readFileSync
 test/scripts/build-schema-migrations.test.ts	generator diagnostics (FAIL/Why/Fix/See)	9	exec-scan
 test/scripts/build-schema-migrations.test.ts	out-of-order landing check	2	exec-scan
@@ -591,8 +596,3 @@ test/write-cap-wedge-8368.test.ts	#8368 write-cap wedge (${kind})	4	readFileSync
 test/yaml-load-bounded-only.test.ts	js-yaml load is imported only by data-frontmatter.ts	2	readFileSync
 # unknown (detectors present, no attributable suite):
 # unknown	test/e2e/postgres-driver-install.test.ts
-test/release-workflow.test.ts	forbid-atx-hub-pr-base.yml expression boundary	1	readFileSync
-test/release-workflow.test.ts	semgrep.yml differential baseline contract	2	readFileSync
-test/scripts/actvox-check-delta.test.ts	fork-delta ratchet	6	readFileSync
-test/scripts/actvox-create-upstream-pr.test.ts	create-upstream-pr.sh integrates in an isolated worktree	4	readFileSync
-test/scripts/actvox-resolve-upstream-merge.test.ts	resolveMerge on a real conflicted merge	1	readFileSync
