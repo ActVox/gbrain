@@ -97,6 +97,7 @@ test/serve-http-route-golden.test.ts	test	9	with its code patch
 test/serve-http-route-runtime-golden.test.ts	test	14	with its code patch	
 test/tool-catalog.test.ts	test	2	with its code patch	
 test/build-llms.test.ts	test	4	with its code patch	v0.60.837.0: the stable-raw-base assertion expects the fork URL from scripts/llms-config.ts
+test/scripts/check-key-files-current-state.test.ts	test	8	with its code patch	v0.60.837.0: upstream cap test pinned to 20000; fork cap is 21000 (scripts/check-key-files-current-state.sh)
 .github/actionlint.yaml	ci	9	no (ActVox runner/CI policy)	
 .github/workflows/e2e.yml	ci	40	no (ActVox runner/CI policy)	runner labels only; paid opt-in dropped at v0.60.428.0 (upstream #5903 GBRAIN_PAID_LANES); +2 at v0.60.837.0 for save-shard-weights
 .github/workflows/heavy-tests.yml	ci	14	no (ActVox runner/CI policy)	runner labels only; paid opt-in dropped at v0.60.428.0 (upstream #5903 GBRAIN_PAID_LANES)
