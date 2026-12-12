@@ -9,6 +9,7 @@ import { opTransport } from './op-fix.ts';
 import { normalizeSlugPrefix, parseSourceIdParam, slugOutsideCallerFence, sourceScopeOpts } from './context.ts';
 import { requestSourceScope } from './search-source-scope.ts';
 import type { ViewReadOpts } from '../entity-views.ts';
+import { resolveReadEligibility } from '../eligibility/policy.ts';
 
 const flag = (ctx: OperationContext, name: string) => (opTransport(ctx) === 'cli' ? `--${name.replace(/_/g, '-')}` : `\`${name}\``);
 
@@ -40,6 +41,7 @@ async function readOpts(ctx: OperationContext, op: string, p: Record<string, unk
     sourceIds: scope.sourceIds ?? (scope.sourceId ? [scope.sourceId] : null),
     worldOnlyFacts: worldOnlyFacts(ctx.remote),
     excludePrivate: await resolveExcludePrivatePages(ctx.engine, ctx.remote),
+    eligibility: await resolveReadEligibility(ctx), // ActVox fork patch: the token floor and trust.read_policy, as search applies them
     ...(fenced ? { pageAllowed: (slug: string) => !slugOutsideCallerFence(ctx, slug), allowedSlugLike } : {}),
   };
 }
