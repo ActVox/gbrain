@@ -378,7 +378,6 @@ describe('data-safety native CI coverage', () => {
     expect(step?.env?.ROBOT_SECONDS).toBe("${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && (matrix.engine == 'postgres' && '620' || '820') || (matrix.engine == 'postgres' && '880' || '1200') }}");
     expect(step?.env?.ROBOT_EXPLORE).toBe("${{ github.event_name == 'schedule' && 'nightly' || '' }}");
     expect(step?.env?.ROBOT_CONCURRENCY).toBe("${{ matrix.engine == 'pglite' && '4' || '2' }}");
-    // ActVox fork: hosted runners only (ci-runner-routing.test.ts).
     expect((job as unknown as { 'runs-on': string })['runs-on']).toBe("${{ matrix.engine == 'pglite' && 'ubuntu-24.04' || 'ubuntu-24.04' }}");
     expect(step?.env?.GBRAIN_PGBOUNCER_URL).toContain(':55433/');
     const argv = (env: Record<string, string>) => Bun.spawnSync(['bash', '-e', '-o', 'pipefail', '-c', `
