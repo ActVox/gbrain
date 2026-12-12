@@ -80,7 +80,8 @@ interface EntityRow { id: number | null; slug: string; source_id: string; title:
 const escapeRegex = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const iso = (v: unknown): string | null => (v === null || v === undefined ? null : new Date(v as string).toISOString());
 // ActVox fork patch: the page gate of search (buildVisibilityClause): needs_rederive marks, archived sources and the read floor.
-const liveSourceSql = (a: string) => `NOT EXISTS (SELECT 1 FROM sources ev_src WHERE ev_src.id = ${a}.source_id AND ev_src.archived)`;
+// Positive match, as search: a source row the caller cannot see (RLS) never counts as live.
+const liveSourceSql = (a: string) => `EXISTS (SELECT 1 FROM sources ev_src WHERE ev_src.id = ${a}.source_id AND NOT ev_src.archived)`;
 const pageGate = (a: string, o: ViewReadOpts) => `AND ${rederiveHiddenSql('pages', a)} AND ${liveSourceSql(a)}
   AND ${pageEligibleSql(a, o.eligibility)} ${o.excludePrivate ? `AND ${privatePagesFilterForCaller(a)}` : ''}`;
 // ActVox fork patch: a fact in an archived source never contributes, as search's live-source check (read-policy-sql.ts).
