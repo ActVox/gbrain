@@ -40,6 +40,7 @@
  */
 
 import { pageLeadSource, projectedLead } from '../page-window/bounded-lead.ts';
+import { truncateUtf8 } from '../text-safe.ts';
 import { hasReadPolicy } from './read-policy-sql.ts';
 import type { BrainEngine } from '../engine.ts';
 import type { SearchResult, PageReadPolicy, DegradedStageEntry } from '../types.ts';
@@ -47,6 +48,7 @@ import { rethrowCapabilityRefusal } from '../engine-capability-refusal.ts';
 import { isTimeoutError, pushDegraded } from './hybrid/degraded.ts';
 import { isMissingSchemaObject } from '../utils.ts';
 import { normalizeAlias } from './alias-normalize.ts';
+import { isPageHiddenByRederive } from '../eligibility/sql.ts';
 import { isLookupShapedQuery } from './query-intent.ts';
 import { applySupersedeDownrank } from './hybrid.ts';
 import { identityTypeAllowed, isExcludedIdentity } from './alias-hop.ts';
@@ -136,16 +138,37 @@ export async function structuralExactLookup(
   if (isSlugShapedQuery(q)) {
     const scopes: Array<string | undefined> =
       opts.sourceIds && opts.sourceIds.length > 0
-        ? [...opts.sourceIds].sort().slice(0, MAX_SLUG_PROBE_SOURCES)
+        ? [...new Set(opts.sourceIds)].sort()
         : opts.sourceId != null
           ? [opts.sourceId]
           : [undefined];
+    let slugHits = 0;
     for (const scope of scopes) {
+      if (slugHits >= MAX_SLUG_PROBE_SOURCES) break;
       try {
-        const page = scope != null
+        let page = scope != null
           ? await engine.getPage(q, { sourceId: scope, excludePrivate: opts.excludePrivate })
           : await engine.getPage(q, { excludePrivate: opts.excludePrivate }); // gbrain-allow-unscoped-getpage — read-only first-match; no paired write
+        if (page && await isPageHiddenByRederive(engine, page)) {
+          // A marked or archived first match must not shadow the same slug in another active source: probe remaining
+          // active sources even when the first match came from an archived source absent from listAllSources.
+          const activeSources = scope == null && typeof engine.listAllSources === 'function'
+            ? (await engine.listAllSources()).map(s => s.id)
+            : [];
+          const tried = new Set<string>();
+          let live: Awaited<ReturnType<BrainEngine['getPage']>> = null;
+          while (!live && page) {
+            const markedIn = page.source_id ?? 'default';
+            if (tried.has(markedIn)) break;
+            tried.add(markedIn);
+            const others = activeSources.filter(id => !tried.has(id));
+            page = others.length ? await engine.getPage(q, { sourceIds: others, excludePrivate: opts.excludePrivate }) : null;
+            if (page && !(await isPageHiddenByRederive(engine, page))) live = page;
+          }
+          page = live;
+        }
         if (!page) continue;
+        const beforeHits = hits.length;
         push({
           page_id: page.id,
           slug: page.slug,
@@ -153,13 +176,14 @@ export async function structuralExactLookup(
           type: page.type,
           source_id: page.source_id ?? scope ?? 'default',
           // Large pages: a bounded, withdrawal-overlaid prefix is sanitized, never the whole body.
-          chunk_text: (await projectedLead(engine, { slug: page.slug, source_id: page.source_id ?? scope ?? 'default', compiled_truth: await pageLeadSource(engine, page) })).slice(0, 200),
+          chunk_text: truncateUtf8(await projectedLead(engine, { slug: page.slug, source_id: page.source_id ?? scope ?? 'default', compiled_truth: await pageLeadSource(engine, page) }), 200),
           chunk_index: 0,
           chunk_id: 0,
           score: 0, // caller assigns the injection score
           alias_hit: true, // identity match — evidence alias_hit → 'exists'
           exact_lookup: 'slug',
         } as SearchResult);
+        if (hits.length > beforeHits) slugHits++;
       } catch {
         // fail-open: slug probe error → no tier hit from this scope
       }

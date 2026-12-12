@@ -4,10 +4,11 @@
  */
 import type { Capability } from '../../engine-capabilities.ts';
 import { RetryAbortError } from '../../retry.ts';
-import { capabilityMissing } from '../errors.ts';
+import { capabilityMissing, nameRefusal, type NamedRefusal } from '../errors.ts';
 import { RUST_ENGINE_MEMBERS } from '../members.ts';
 import { mapStoreError, type StoreErrorContext } from '../store-errors.ts';
 import type { StoreBrain } from '../store.ts';
+import type { EffectClaimRef } from '../../engine-sql/persistence-effect-worker.ts';
 
 /** A member implemented on the store: `brain` first, then the arguments of the BrainEngine member it serves. */
 export type StoreMember<Args extends unknown[], R> = (brain: StoreBrain, ...args: Args) => Promise<R>;
@@ -36,9 +37,10 @@ export function takeOptions(member: string, opts: object | undefined, supported:
   return out;
 }
 
-/** Refuses a member whose arguments need something the store does not have. */
-export function refuseMember(member: string, what: string): never {
-  throw capabilityMissing(memberCapability(member), `${member} (${what})`);
+/** Refuses a member whose arguments need something the store does not have; `refusal` names the case for the swap report. */
+export function refuseMember(member: string, what: string, refusal?: NamedRefusal): never {
+  const error = capabilityMissing(memberCapability(member), `${member} (${what})`);
+  throw refusal ? nameRefusal(error, refusal) : error;
 }
 
 /** Runs one store call and maps a rejection. `ctx` names the page and source for the errors that need them. */
@@ -51,6 +53,11 @@ export async function requireTextColumn(brain: StoreBrain, member: string): Prom
     if (await brain.getConfig(key)) refuseMember(member, `config ${key} selects another embedding column`);
   }
 }
+
+/** The handles `initSchema` has run on: a brain is fresh (readFreshContentDatabase) until then, as a SQL database is until its schema exists. */
+const SCHEMA_INITIALISED = Symbol('gbrain.schemaInitialised');
+export function markSchemaInitialised(brain: StoreBrain): void { (brain as unknown as Record<symbol, boolean>)[SCHEMA_INITIALISED] = true; }
+export function schemaInitialised(brain: StoreBrain): boolean { return (brain as unknown as Record<symbol, boolean>)[SCHEMA_INITIALISED] === true; }
 
 export async function storeCall<T>(ctx: StoreErrorContext, run: () => Promise<T>): Promise<T> {
   try {
@@ -77,4 +84,9 @@ export function throwIfAborted(signal: AbortSignal | undefined): void {
  */
 export function namedSourceIds(ids: readonly unknown[]): string[] {
   return [...new Set(ids.filter((id): id is string => typeof id === 'string' && id !== ''))];
+}
+
+/** One effect settle statement (`advanceEffectRow`, `retryEffectRow`, ...): the claim as the store reads it, its id as text (the store casts it as Postgres casts `$1`); true when it matched the claim. */
+export function settleEffect(brain: StoreBrain, member: string, claim: EffectClaimRef): Promise<boolean> {
+  return storeCall({ member }, () => brain.settleEffect(member, { ...claim, id: String(claim.id) })) as Promise<boolean>;
 }

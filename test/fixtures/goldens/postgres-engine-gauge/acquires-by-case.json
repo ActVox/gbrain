@@ -250,6 +250,11 @@
     "listFiles#default": {},
     "listFiles#page_slug": {},
     "listFilesForPage#default": {},
+    "listImportOriginDirs#default": {
+      "raw": 1
+    },
+    "listKnownNames#person": {},
+    "listKnownNames#remote": {},
     "listLinkSources#default": {},
     "listLinkSources#sourceId": {},
     "listLinkSources#sourceIds": {},
@@ -321,7 +326,9 @@
     "migrateFactsToCanonical#default": {
       "raw": 1
     },
-    "purgeDeletedPages#default": {},
+    "purgeDeletedPages#default": {
+      "raw": 4
+    },
     "purgeDeletedPages#dryRun": {},
     "putCodeTraversalCache#default": {
       "raw": 1
@@ -394,6 +401,12 @@
     },
     "revertToVersion#default": {},
     "revertToVersion#sourceId": {},
+    "sampleDefaultHashTwinSlugs#default": {
+      "raw": 1
+    },
+    "sampleImportedDirSlugs#default": {
+      "raw": 1
+    },
     "sealChunks#default": {
       "raw": 4,
       "tx": 1

@@ -30,7 +30,7 @@
 #
 # Env overrides (for the guard's own test):
 #   GBRAIN_DOC_GUARD_ROOT        repo root to scan (default: script's ../)
-#   GBRAIN_CLAUDE_MD_MAX_BYTES   CLAUDE.md hard cap (default: 36000; ActVox fork: +1000 for the fork version-policy paragraph)
+#   GBRAIN_CLAUDE_MD_MAX_BYTES   CLAUDE.md hard cap (default: 21000; ActVox fork: +1000 for the fork version-policy paragraph)
 #   GBRAIN_TESTING_MD_MAX_BYTES  docs/TESTING.md hard cap (default: 120000)
 #
 # Exit codes:
@@ -40,7 +40,7 @@
 set -uo pipefail
 
 ROOT="${GBRAIN_DOC_GUARD_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
-MAX_BYTES="${GBRAIN_CLAUDE_MD_MAX_BYTES:-36000}"
+MAX_BYTES="${GBRAIN_CLAUDE_MD_MAX_BYTES:-21000}"
 TESTING_MAX_BYTES="${GBRAIN_TESTING_MD_MAX_BYTES:-120000}"
 
 # Reference docs that MUST stay current-state (history-free).

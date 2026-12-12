@@ -17,6 +17,9 @@ export function printSyncHelp(): void {
   console.log(`Usage: gbrain sync [options]
 
 Sync the brain repo's text content into the engine, then embed.
+When a live 'gbrain autopilot' daemon is already running, bare 'gbrain sync'
+checks freshness, nudges autopilot if behind, and exits immediately instead of
+blocking; pass '--foreground' (or '--foreground --source <id>') to run inline.
 
 A file whose content refuses deterministically (frontmatter gbrain cannot
 read without guessing, a conflicting frontmatter slug, over-size, a
@@ -110,8 +113,9 @@ Classic brains / advanced (classic sync, processing opt-outs, one-off repair):
   --workers N          Run the import phase with N parallel workers
                        (alias: --concurrency). Default: 4 when the
                        diff is >100 files, else serial.
-  --repo <path>        Path to the brain repo. Defaults to the path
-                       saved by 'gbrain init'.
+  --repo <path>        Resolve a registered source by its checkout path
+                       (register first with 'gbrain sources add <id>
+                       --path <path>'; classic brains accept any repo).
   --full               Force a full re-sync (rare; usually incremental).
   --redact-paths       With --dry-run --json: sample paths become sha256
                        prefixes and slugs are dropped, so the counts can
@@ -202,6 +206,10 @@ Classic brains / advanced (classic sync, processing opt-outs, one-off repair):
                        from error_count and the rc=1 gate). Use skip on
                        brains whose sources were registered from more
                        than one machine.
+  --foreground         Force a synchronous foreground sync even when a live
+                       'gbrain autopilot' daemon is already syncing the brain
+                       (and wait on an active drain lease instead of returning
+                       immediately).
   --yes                Accept any interactive prompts (CI / non-TTY).
 
 Subcommands:
@@ -312,6 +320,7 @@ export function parseSyncFlags(args: string[]) {
   const jsonOut = args.includes('--json');
   const redactPaths = args.includes('--redact-paths');
   const yesFlag = args.includes('--yes');
+  const foreground = args.includes('--foreground');
   // v0.41.6.0 D3: lock-recovery flags. --break-lock (safe) verifies the
   // holder is local-host + (TTL-expired OR PID-dead+60s-old) before
   // deleting the row. --force-break-lock skips the liveness check. Both
@@ -341,7 +350,7 @@ export function parseSyncFlags(args: string[]) {
     console.error(`--max-age cannot be combined with --force-break-lock (force skips all guards).`);
     process.exit(1);
   }
-  return { repoPath, watch, interval, dryRun, full, noPull, noBulk, lanes, noEmbed, noExtract, skipFailed, retryFailed, resetCheckpoint, noSchemaPack, includeGitignored, workingTree, syncAll, missingPathMode, jsonOut, redactPaths, yesFlag, breakLock, forceBreakLock, maxAgeSeconds };
+  return { repoPath, watch, interval, dryRun, full, noPull, noBulk, lanes, noEmbed, noExtract, skipFailed, retryFailed, resetCheckpoint, noSchemaPack, includeGitignored, workingTree, syncAll, missingPathMode, jsonOut, redactPaths, yesFlag, foreground, breakLock, forceBreakLock, maxAgeSeconds };
 }
 
 export type SyncFlags = ReturnType<typeof parseSyncFlags>;

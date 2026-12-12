@@ -19,6 +19,7 @@ import type { BrainEngine, TakeHit, Take } from '../engine.ts';
 import type { TrustTier } from '../trust/tier.ts';
 import { EXTERNAL_DATA_RULE, needsDataEnvelope, trustAttributes } from '../eligibility/labels.ts';
 import { hybridSearch } from '../search/hybrid.ts';
+import { withLiteralQueryOperators } from '../search/query-operators.ts';
 import { INTERNAL_BREADTH_SEARCH_OPTS } from '../search/internal-breadth.ts';
 import { resolveHardExcludes } from '../search/source-boost.ts';
 import { boundedProjectedPrefix } from '../page-window/document.ts';
@@ -30,7 +31,7 @@ import { filterPagesToWindow, type TemporalWindow } from './temporal-window.ts';
 import { pageContentDate } from './temporal-context.ts';
 import { sanitizeQueryForPrompt } from '../search/expansion.ts';
 import { evidenceTitle } from '../search/evidence-date.ts';
-import { fenceTranscriptText, neutralizeToolCalls, quoteLabel } from '../search/transcript-quote.ts';
+import { fenceTranscriptText, neutralizeToolCalls, quoteLabel, type OperatorMeetingSet } from '../search/transcript-quote.ts';
 import { ensureWellFormed } from '../text-safe.ts';
 import { CJK_SLUG_CHARS } from '../cjk.ts';
 import type { IntentAsk } from '../search/decide-retrieval.ts';
@@ -179,14 +180,14 @@ export async function runGather(
   // sized for breadth (default 40) could collapse to 1-6 pages and starve
   // synthesis. Precision trimming is the synth prompt's job here.
   const pagesPromise = (window ? Promise.all([
-    hybridSearch(engine, opts.question, {
+    hybridSearch(engine, opts.question, withLiteralQueryOperators({
       limit: Math.min(gatherLimit * 4, 200),
       expansion: false,
       ...INTERNAL_BREADTH_SEARCH_OPTS,
       ...pageScope,
       decide,
       onMeta,
-    }),
+    })),
     engine.listPages({
       ...(window.startMs !== null ? { effective_after: new Date(window.startMs).toISOString() } : {}),
       ...(window.endMs !== null ? { effective_before: new Date(window.endMs).toISOString() } : {}),
@@ -207,14 +208,14 @@ export async function runGather(
     windowDiagnostic = { dropped: filtered.droppedOutOfWindow, undatedKept: filtered.undatedKept };
     outsideWindowSlugs = filtered.dropped.map(page => page.slug);
     return filtered.kept.slice(0, gatherLimit);
-  }) : hybridSearch(engine, opts.question, {
+  }) : hybridSearch(engine, opts.question, withLiteralQueryOperators({
     limit: gatherLimit,
     expansion: false,
     ...INTERNAL_BREADTH_SEARCH_OPTS,
     ...pageScope,
     decide,
     onMeta,
-  })).catch((e) => {
+  }))).catch((e) => {
     warnings.push('GATHER_HYBRID_FAILED');
     process.stderr.write(`[think.gather] hybrid stream failed: ${(e as Error).message}\n`);
     return [] as SearchResult[];
@@ -666,7 +667,7 @@ export function renderPagesBlockDetailed(
   pages: SearchResult[],
   excerptLen = 600,
   query = '',
-  opts: { verbatim?: boolean | ((p: SearchResult) => boolean); verbatimLen?: number; timeZone?: string; titles?: boolean } = {},
+  opts: { verbatim?: boolean | ((p: SearchResult) => boolean); verbatimLen?: number; timeZone?: string; titles?: boolean; operatorMeetings?: OperatorMeetingSet } = {},
 ): { text: string; truncated: boolean } {
   let truncated = false;
   const text = pages.map((p, idx) => {
@@ -684,7 +685,8 @@ export function renderPagesBlockDetailed(
     const slugIdentity = slug.split('/').pop()?.replace(/[-_]/g, ' ') ?? '';
     const raw = String(page.chunk_text ?? page.compiled_truth ?? page.snippet ?? '');
     // #8042: a chat page's text is quoted (tool calls summarized before the excerpt, the rendered text fenced).
-    const quote = quoteLabel({ ...p, chunk_text: raw });
+    // GST-4961: a meeting verified as the operator's own notes (`operatorMeetings`) is not a chat page.
+    const quote = quoteLabel({ ...p, chunk_text: raw }, false, opts.operatorMeetings);
     const content = quote === null ? raw : neutralizeToolCalls(raw);
     const quoted = (text: string) => (quote === null ? text : fenceTranscriptText(text, quote));
     const flag = (p.injection_suspected ? `${INJECTION_SUSPECTED_LINE}\n` : '')

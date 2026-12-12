@@ -11,7 +11,7 @@
  */
 import type { BrainEngine } from '../../core/engine.ts';
 import { LATEST_VERSION } from '../../core/migrate.ts';
-import { loadConfig } from '../../core/config.ts';
+import { isThinClient, loadConfig } from '../../core/config.ts';
 import { loadCompletedMigrations } from '../../core/preferences.ts';
 import { hostWorkOwedForVersion, hostWorkOwedMessage, indexCompletedEntries, isFreshInstallStamp, migrationLedgerSummary, trailingPartialCount } from '../../core/migration-ledger.ts';
 import { VERSION } from '../../version.ts';
@@ -67,7 +67,9 @@ import {
 } from './schema-pack-checks.ts';
 import { managedPersistenceEnabled } from '../../core/persistence/ownership.ts';
 import { checkSynopsisTierCoverage } from './checks/synopsis-coverage.ts';
-import { brainScorePlanFix, checkError } from './check-fix.ts';
+import { embeddingsDisabled } from '../../core/embedding-disabled.ts';
+import { formatDoctorBrainScoreCheck } from './brain-score.ts';
+import { checkError } from './check-fix.ts';
 import type { RenderContext } from '../../core/agent-output.ts';
 
 // Same alias the local doctor keeps for its own freshness checks; the alias
@@ -205,13 +207,7 @@ export async function doctorReportRemote(
   // 3. Brain score (#4592: same scope as the connection count above)
   try {
     const health = await engine.getHealth({ sourceIds: opts.sourceIds });
-    const score = health.brain_score ?? 0;
-    checks.push({
-      name: 'brain_score',
-      status: score >= 70 ? 'ok' : score >= 50 ? 'warn' : 'fail',
-      message: `Brain score ${score}/100`,
-      ...(score >= 70 ? {} : { fix: brainScorePlanFix() }),
-    });
+    checks.push(formatDoctorBrainScoreCheck(health, await embeddingsDisabled(engine), { breakdown: false }));
   } catch (e) {
     checks.push(checkError('brain_score', 'compute', e));
   }
@@ -250,8 +246,12 @@ export async function doctorReportRemote(
       if (partialCount >= 3) wedged.push(v);
     }
     const newestRun = completedVersions.reduce<string | null>((a, v) => (a === null || compareVersions(v, a) > 0 ? v : a), null);
-    const pending = completed.length === 0 ? [] : migrationLedgerSummary(VERSION).pending.filter(v =>
-      (newestRun !== null && compareVersions(v, newestRun) < 0) || history.get(v)?.at(-1)?.status === 'retry');
+    const thinNow = isThinClient(loadConfig());
+    const pending = completed.length === 0 ? [] : migrationLedgerSummary(VERSION).pending.filter(v => {
+      const last = history.get(v)?.at(-1);
+      if (thinNow && last?.status === 'retry' && last.reason === 'thin_client_no_local_db') return false;
+      return (newestRun !== null && compareVersions(v, newestRun) < 0) || last?.status === 'retry';
+    });
     if (wedged.length > 0) {
       const cmd = wedged.map(v => `gbrain apply-migrations --force-retry ${v}`).join(' && ');
       checks.push({
@@ -301,13 +301,10 @@ export async function doctorReportRemote(
   // doctor's check at the same name. Runs server-side; the result is
   // returned to the thin-client over MCP.
   try {
-    const { findMisroutedPages } = await import('../../core/multi-source-drift.ts');
+    const { findMisroutedPages, loadMultiSourceDriftSources } = await import('../../core/multi-source-drift.ts');
     // Source isolation: a scoped caller's roster (and the sample slugs the
     // walk returns) stays inside its grant; unscoped = brain-wide.
-    const sources = await engine.executeRaw<{ id: string; local_path: string | null }>(
-      `SELECT id, local_path FROM sources ${opts.sourceIds ? 'WHERE id = ANY($1::text[])' : ''}`,
-      opts.sourceIds ? [opts.sourceIds] : undefined,
-    );
+    const sources = await loadMultiSourceDriftSources(engine, opts.sourceIds);
     const nonDefaultWithPath = sources.filter(s => s.id !== 'default' && s.local_path);
     if (sources.length > 1 && nonDefaultWithPath.length > 0) {
       const result = await findMisroutedPages(
@@ -432,7 +429,7 @@ export async function doctorReportRemote(
   //   - grade_confidence_drift: judge self-reported confidence vs actual accuracy (CDX-11 mitigation)
   //   - voice_gate_health: voice gate failure rate over the last 7 days
   checks.push(await checkAbandonedThreads(engine, { sourceIds: opts.sourceIds }));
-  checks.push(await checkCalibrationFreshness(engine, { sourceIds: opts.sourceIds }));
+  checks.push(await checkCalibrationFreshness(engine, { sourceIds: opts.sourceIds, remote: opts.remote !== false }));
   checks.push(await checkGradeConfidenceDrift(engine, { sourceIds: opts.sourceIds }));
   checks.push(await checkVoiceGateHealth(engine, { sourceIds: opts.sourceIds }));
 

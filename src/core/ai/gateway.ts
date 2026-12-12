@@ -33,7 +33,7 @@ import { createAnthropic } from '@ai-sdk/anthropic';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { z } from 'zod';
 
-import { DEFAULT_CHARS_PER_TOKEN, DEFAULT_SAFETY_FACTOR, capBatchItems, embedRequestMaxInputTokens, planEmbedRequests, rerankRequestMaxInputTokens, truncateEmbedInputs } from './embed-batch-plan.ts';
+import { admitSingleEmbedReservation, DEFAULT_CHARS_PER_TOKEN, DEFAULT_SAFETY_FACTOR, capBatchItems, embedRequestMaxInputTokens, planEmbedRequests, rerankRequestMaxInputTokens, runAdmittedEmbedBatches, splitEmbedHalf, truncateEmbedInputs, withAdmittedEmbedBatch } from './embed-batch-plan.ts';
 export { splitByTokenBudget, capBatchItems, NO_BATCH_CAP_SUB_BATCH_ITEMS } from './embed-batch-plan.ts';
 import { BudgetTracker, type BudgetReservation } from '../budget/budget-tracker.ts';
 import { failedCallUsage, recordOnTracker } from './budget-record.ts';
@@ -58,6 +58,8 @@ import {
 } from './recipes/openrouter.ts';
 import { resolveModelDetailed, resolveEffectiveChatModel, resolveEffectiveExpansionModel } from '../model-config.ts';
 import { readLegacyModelPin } from './legacy-model-pin.ts';
+import { repairToolPairing, recordToolLoopResult, type ToolLoopDoomDecision, type ToolLoopDoomController } from './gateway-tool-pairing.ts';
+export { repairToolPairing, type ToolLoopDoomDecision, type ToolLoopDoomController };
 import { snapshotConfigReader } from '../config-snapshot.ts';
 import { clearGatewayModelSources, gatewayModelSource, setGatewayModelSource } from './gateway-model-sources.ts';
 import { parseLlmJson } from '../llm-json.ts';
@@ -1664,10 +1666,8 @@ export async function embed(texts: string[], opts?: EmbedOpts): Promise<Float32A
   const batches = typeof perCall === 'number' && Number.isSafeInteger(perCall) && perCall > 0
     ? planned.flatMap(batch => capBatchItems(batch, perCall)) : planned;
 
-  const allEmbeddings: Float32Array[] = [];
-  for (const batch of batches) {
-    allEmbeddings.push(...await embedSubBatch(batch, model, providerOpts, expected, recipe, modelId, resolveTarget, opts));
-  }
+  const allEmbeddings = await runAdmittedEmbedBatches(batches, truncated.length, sent, `${recipe.id}:${modelId}`,
+    batch => embedSubBatch(batch, model, providerOpts, expected, recipe, modelId, resolveTarget, opts));
   return screenEmbeddings(truncated, sent, allEmbeddings, `${recipe.id}:${modelId}`);
 }
 
@@ -1768,7 +1768,8 @@ async function embedSubBatch(
   const ceiling = embedRequestMaxInputTokens(texts, recipe, modelId);
   const estimate = Math.ceil(texts.reduce((n, text) => n + text.length, 0) / Math.max(recipe.touchpoints.embedding?.chars_per_token ?? DEFAULT_CHARS_PER_TOKEN, 1));
   const charge = capped ? ceiling : estimate;
-  const reservation = tracker?.reserve({ modelId: servedModel, estimatedInputTokens: charge, maxOutputTokens: 0, kind: 'embed', label: 'gateway.embed' });
+  return withAdmittedEmbedBatch(tracker, texts, { modelId: servedModel, estimatedInputTokens: charge, maxOutputTokens: 0, kind: 'embed', label: 'gateway.embed' }, opts?.abortSignal,
+    slice => embedSubBatch(slice, model, providerOpts, expectedDims, recipe, modelId, requestedModelId, opts), async reservation => {
   const record = { modelId: servedModel, reservation, requestedModelId, embeddingDims: expectedDims, kind: 'embed' as const };
   try {
     // A guard or a cap admits one attempt per hold, so the SDK's hidden retries are off; an uncapped metered page step makes only the attempts it reserved for.
@@ -1829,14 +1830,12 @@ async function embedSubBatch(
     // batch to make forward progress without dropping work.
     if (isTokenLimitError(err) && texts.length > MIN_SUB_BATCH) {
       shrinkOnMiss(recipe);
-      const mid = Math.ceil(texts.length / 2);
-      const left = await embedSubBatch(texts.slice(0, mid), model, providerOpts, expectedDims, recipe, modelId, requestedModelId, opts);
-      const right = await embedSubBatch(texts.slice(mid), model, providerOpts, expectedDims, recipe, modelId, requestedModelId, opts);
-      return [...left, ...right];
+      return splitEmbedHalf(texts, slice => embedSubBatch(slice, model, providerOpts, expectedDims, recipe, modelId, requestedModelId, opts));
     }
     reportEmbeddingAuthFailure(recipe, err);
     throw normalizeAIError(err, `embed(${recipe.id}:${modelId})`, redactKeys, embeddingModelNotFoundHint());
   }
+  });
 }
 
 /** Embed one text (convenience wrapper). */
@@ -1913,7 +1912,7 @@ export async function embedMultimodal(
   const mmModelId = `${recipe.id}:${parsed.modelId}`;
   const charsPerToken = Math.max(recipe.touchpoints.embedding?.chars_per_token ?? DEFAULT_CHARS_PER_TOKEN, 1);
   const estimatedInputTokens = inputs.reduce((n, input) => n + (input.kind === 'text' ? Math.ceil(input.text.length / charsPerToken) : MULTIMODAL_IMAGE_TOKEN_CEILING), 0);
-  const reservation = tracker.reserve({ modelId: mmModelId, estimatedInputTokens, maxOutputTokens: 0, kind: 'embed', label: 'gateway.multimodal' });
+  const reservation = await admitSingleEmbedReservation(tracker, { modelId: mmModelId, estimatedInputTokens, maxOutputTokens: 0, kind: 'embed', label: 'gateway.multimodal' }, opts.abortSignal);
   const usage: { tokens: number | null } = { tokens: 0 };
   try {
     const out = await embedMultimodalUnmetered(inputs, opts, usage);
@@ -3036,61 +3035,7 @@ export function toModelMessages(
   });
 }
 
-/**
- * Last-resort normalization at the `chat()` boundary: back-fill error stubs for
- * any assistant tool-call that isn't answered by the immediately-following
- * tool-result turn. The subagent handler already balances its own transcript
- * (see reconcileGatewayReplay), so this is a no-op there — it exists for the
- * paths reconcile can't reach: a partially-answered turn, a provider that
- * duplicates or drops tool-call IDs (local vLLM), or a `finishReason:'length'`
- * truncation mid-batch. Without it those histories throw
- * AI_MissingToolResultsError inside `generateText`. No-op on balanced input.
- *
- * @internal exported for tests.
- */
-export function repairToolPairing(messages: ChatMessage[]): ChatMessage[] {
-  const out: ChatMessage[] = [];
-  for (let i = 0; i < messages.length; i++) {
-    const m = messages[i];
-    out.push(m);
-    if (typeof m.content === 'string' || m.role !== 'assistant') continue;
-
-    const calls = m.content.filter(
-      (b): b is Extract<ChatBlock, { type: 'tool-call' }> => b.type === 'tool-call',
-    );
-    if (calls.length === 0) continue;
-
-    // v6 only accepts results in the immediately-following message.
-    const next = messages[i + 1];
-    const nextBlocks = next && typeof next.content !== 'string' ? next.content : [];
-    const resolved = new Set(
-      nextBlocks
-        .filter((b): b is Extract<ChatBlock, { type: 'tool-result' }> => b.type === 'tool-result')
-        .map((b) => b.toolCallId),
-    );
-
-    const missing = calls.filter((c) => !resolved.has(c.toolCallId));
-    if (missing.length === 0) continue;
-
-    const stubs: ChatBlock[] = missing.map((c) => ({
-      type: 'tool-result',
-      toolCallId: c.toolCallId,
-      toolName: c.toolName,
-      output: 'tool result unavailable (recovered after interrupted run)',
-      isError: true,
-    }));
-
-    if (resolved.size > 0) {
-      // A tool-result message follows but is incomplete — merge the stubs in.
-      out.push({ role: next!.role, content: [...(nextBlocks as ChatBlock[]), ...stubs] });
-      i++; // the merged message replaces the original; don't emit it twice.
-    } else {
-      // No following tool-result message at all — synthesize one.
-      out.push({ role: 'user', content: stubs });
-    }
-  }
-  return out;
-}
+// repairToolPairing lives in ./gateway-tool-pairing.ts (re-exported above).
 
 export interface ChatResult {
   /** Final text content concatenated from text blocks. */
@@ -3140,6 +3085,8 @@ export interface ChatOpts {
    * LongMemEval evaluate_qa.py setting) so verdicts are reproducible.
    */
   temperature?: number;
+  /** Deterministic sampling seed, threaded verbatim to the AI SDK call (e.g. fixed-card evals). */
+  seed?: number;
   abortSignal?: AbortSignal;
   /**
    * Replaces the default chat backstop (`GBRAIN_AI_CHAT_TIMEOUT_MS`, 300 s)
@@ -3592,18 +3539,59 @@ export async function chat(opts: ChatOpts): Promise<ChatResult> {
   }
 }
 
+/**
+ * Whether `modelStr` can ride the batch lane (src/core/ai/batch/): the native
+ * Anthropic recipe, an API key in this engine's scope and the official
+ * endpoint. Returns the scoped key, or the reason the call keeps the normal route.
+ */
+export function batchLaneEligibility(modelStr: string): { ok: true; apiKey: string; modelId: string } | { ok: false; reason: string } {
+  let resolved: ReturnType<typeof resolveRecipe>;
+  try { resolved = resolveRecipe(modelStr); } catch { return { ok: false, reason: 'unknown_model' }; }
+  const { parsed, recipe } = resolved;
+  if (recipe.implementation !== 'native-anthropic') return { ok: false, reason: `provider ${recipe.id} has no batch route (native Anthropic API keys only)` };
+  let cfg: AIGatewayConfig;
+  try { cfg = configFor(recipe, 'chat'); } catch { return { ok: false, reason: 'the Anthropic provider is not configured for this engine' }; }
+  const apiKey = cfg.env.ANTHROPIC_API_KEY;
+  if (!apiKey) return { ok: false, reason: 'no Anthropic API key in this engine scope' };
+  if (resolveNativeBaseUrl('anthropic', cfg)) return { ok: false, reason: 'a custom Anthropic base URL (proxy) is configured' };
+  return { ok: true, apiKey, modelId: parsed.modelId };
+}
+
+/**
+ * One chat on the batch lane. The request goes to a fresh, uncached native
+ * Anthropic client whose `fetch` is the lane's local capture/replay fetch, so
+ * the cached client an interactive call uses is never touched. Nothing reaches
+ * the network here: no budget reservation or record, no usage row, no
+ * invocation guard, no SDK retry and no fallback model. The lane admits and
+ * settles the money itself, when it submits a batch and when results arrive.
+ */
+export async function chatOnBatchLane(opts: ChatOpts, laneFetch: typeof fetch): Promise<ChatResult> {
+  const { BatchLaneUnsupported } = await import('./batch/errors.ts');
+  refuseUnscoped();
+  if (opts.tools?.length) throw new BatchLaneUnsupported('tool-using calls do not batch');
+  const modelStr = opts.model ?? getChatModel();
+  const eligible = batchLaneEligibility(modelStr);
+  if (!eligible.ok) throw new BatchLaneUnsupported(eligible.reason);
+  const maxOutputTokens = opts.thinking === 'off' ? thinkingOffOutputCap(modelStr, opts.maxTokens ?? defaultMaxOutputTokens(modelStr)) : (opts.maxTokens ?? defaultMaxOutputTokens(modelStr));
+  const model = createAnthropic({ apiKey: eligible.apiKey, fetch: laneFetch }).languageModel(eligible.modelId);
+  return chatAdmitted(opts, {
+    tracker: null, modelStrEarly: modelStr, estimatedInputTokens: 0, maxOutputTokens,
+    chatRecord: { requestedModelId: modelStr, purpose: opts.purpose, label: 'gateway.chat.batch_lane' },
+  }, { model });
+}
+
 /** One admitted chat attempt: the provider call plus its budget record. */
 async function chatAdmitted(opts: ChatOpts, admitted: {
   tracker: BudgetTracker | null; modelStrEarly: string; estimatedInputTokens: number; maxOutputTokens: number;
   chatRecord: { requestedModelId: string; purpose?: string; label: string; reservation?: BudgetReservation };
-}): Promise<ChatResult> {
+}, lane?: { model: any }): Promise<ChatResult> {
   const { tracker, modelStrEarly, estimatedInputTokens, maxOutputTokens, chatRecord } = admitted;
 
   // Test seam: when a test transport is installed, route through it without
   // touching provider resolution, AI SDK, or any network. See
   // __setChatTransportForTests. Production paths see _chatTransport === null.
   if (gw().providers) configFor(resolveRecipe(modelStrEarly).recipe, 'chat');
-  if (_chatTransport) {
+  if (_chatTransport && !lane) {
     let res: ChatResult | null = null;
     let threw: unknown = null;
     try {
@@ -3636,7 +3624,9 @@ async function chatAdmitted(opts: ChatOpts, admitted: {
   }
 
   const modelStr = modelStrEarly;
-  const { model, recipe, modelId } = await resolveChatProvider(modelStr);
+  const { model, recipe, modelId } = lane
+    ? (({ parsed, recipe: r }) => ({ model: lane.model, recipe: r, modelId: parsed.modelId }))(resolveRecipe(modelStr))
+    : await resolveChatProvider(modelStr);
   const cfg = requireConfig();
 
   const supportsCache = chatSupportsPromptCache(recipe, modelId);
@@ -3724,7 +3714,7 @@ async function chatAdmitted(opts: ChatOpts, admitted: {
 
   let _budgetRecorded = false;
   const _recordBudget = (usage: { inputTokens: number; outputTokens: number; failed?: boolean; estimated?: boolean }): void => {
-    if (_budgetRecorded) return;
+    if (_budgetRecorded || lane) return;
     _budgetRecorded = true;
     recordOnTracker(tracker, { ...chatRecord, modelId: `${recipe.id}:${modelId}`, ...usage });
   };
@@ -3764,13 +3754,16 @@ async function chatAdmitted(opts: ChatOpts, admitted: {
     ? jsonSchemaOutput(opts.responseSchema)
     : undefined;
 
-  const generate = (out: typeof output) => guardedGeneration(modelStr, _generateTextTransport, {
+  const generate = (out: typeof output) => (lane
+    ? (args: any) => _generateTextTransport({ ...args, maxRetries: 0 })
+    : (args: any) => guardedGeneration(modelStr, _generateTextTransport, args))({
     model,
     system: systemParam,
     messages: toModelMessages(repairToolPairing(opts.messages), cacheControlValue) as any,
     tools: opts.tools && opts.tools.length > 0 ? tools : undefined,
     maxOutputTokens,
     ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
+    ...(opts.seed !== undefined ? { seed: opts.seed } : {}),
     output: out,
     // v0.42.20.0 — default a chat timeout (composes with the caller's signal,
     // shorter wins). Covers native-anthropic (the default provider + facts Haiku).
@@ -3858,7 +3851,8 @@ async function chatAdmitted(opts: ChatOpts, admitted: {
       ...(typeof reasoningTokens === 'number' && Number.isFinite(reasoningTokens) ? { reasoning_tokens: reasoningTokens } : {}),
     };
     // #4218 success boundary: durable usage ledger (fire-and-forget, fail-open).
-    recordChatUsage({
+    // A batch-lane answer is paid and recorded once, at its batch's settlement.
+    if (!lane) recordChatUsage({
       model: `${recipe.id}:${modelId}`,
       provider: recipe.id,
       usage: { ...usageOut, cache_write_tokens: usageOut.cache_creation_tokens },
@@ -3876,7 +3870,7 @@ async function chatAdmitted(opts: ChatOpts, admitted: {
       providerMetadata,
     };
   } catch (err) {
-    if (isAIInvocationPolicyError(err)) throw err;
+    if (isAIInvocationPolicyError(err) || lane) throw err;
     // Pessimistic fallback (A3 amended): when err.usage isn't there, charge
     // the worst-case ceiling — better to overcount on failure than under.
     _recordBudget(failedCallUsage(err, { inputTokens: estimatedInputTokens, outputTokens: maxOutputTokens }));
@@ -3980,7 +3974,10 @@ export interface ToolLoopOpts {
    * with no matching results and non-Anthropic providers rejected the
    * unbalanced history (AI_MissingToolResultsError). Fires per completed round.
    */
-  onToolResultTurn?: (turnIdx: number, messageIdx: number, blocks: ChatBlock[]) => Promise<void>;
+  onToolResultTurn?: (turnIdx: number, messageIdx: number, blocks: ChatBlock[], meta?: { doomStop?: Record<string, unknown> }) => Promise<void>;
+
+  /** Opt-in doom-loop breaker (GST-5462). Omitted by skillopt rollouts. */
+  doomLoop?: ToolLoopDoomController;
 
   /** Optional per-call heartbeat for observability. */
   onHeartbeat?: (event: string, data: Record<string, unknown>) => void;
@@ -4003,7 +4000,7 @@ export type TurnPermit =
   | (() => Promise<void> | void)
   | { release: () => Promise<void> | void; signal?: AbortSignal };
 
-export type ToolLoopStopReason = 'end' | 'length' | 'max_turns' | 'refusal' | 'content_filter' | 'aborted' | 'unrecoverable' | 'empty_response';
+export type ToolLoopStopReason = 'end' | 'length' | 'max_turns' | 'refusal' | 'content_filter' | 'aborted' | 'unrecoverable' | 'empty_response' | 'doom_loop';
 
 export interface ToolLoopResult {
   finalText: string;
@@ -4012,6 +4009,8 @@ export interface ToolLoopResult {
   stopReason: ToolLoopStopReason;
   /** Final messages array including all assistant + tool results. Caller persists if desired. */
   messages: ChatMessage[];
+  /** Server-owned doom-loop stop metadata when stopReason === 'doom_loop'. */
+  doomStop?: Record<string, unknown>;
 }
 
 /**
@@ -4053,6 +4052,7 @@ export async function toolLoop(opts: ToolLoopOpts): Promise<ToolLoopResult> {
   let messageIdx = opts.replayState?.nextMessageIdx ?? 0;
   let finalText = '';
   let stopReason: ToolLoopStopReason = 'end';
+  let terminalDoomStop: Record<string, unknown> | undefined;
 
   while (turnIdx < maxTurns) {
     if (opts.abortSignal?.aborted) {
@@ -4147,23 +4147,29 @@ export async function toolLoop(opts: ToolLoopOpts): Promise<ToolLoopResult> {
 
     // D11 + write-ordering invariant: persist pending → execute → settle.
     const toolResultBlocks: ChatBlock[] = [];
+    let roundDoomStop: Record<string, unknown> | null = null;
     for (let callIdx = 0; callIdx < toolCalls.length; callIdx++) {
       const call = toolCalls[callIdx];
       if (opts.abortSignal?.aborted) {
         stopReason = 'aborted';
         break;
       }
-
-      const handler = handlers.get(call.toolName);
-      if (!handler) {
-        // Tool not registered. Synthesize an error result; don't persist.
+      if (roundDoomStop) {
         toolResultBlocks.push({
           type: 'tool-result',
           toolCallId: call.toolCallId,
           toolName: call.toolName,
-          output: `tool "${call.toolName}" is not in the registry for this subagent`,
+          output: opts.doomLoop?.skipMessage ?? 'Tool call skipped: subagent stopped after detecting a repeated loop.',
           isError: true,
         });
+        continue;
+      }
+
+      const handler = handlers.get(call.toolName);
+      if (!handler) {
+        // Tool not registered. Synthesize an error result; don't persist.
+        const msg = `tool "${call.toolName}" is not in the registry for this subagent`;
+        roundDoomStop = recordToolLoopResult(toolResultBlocks, call, msg, true, turnIdx, assistantMessageIdx, callIdx, opts.doomLoop);
         opts.onHeartbeat?.('tool_failed', { turn_idx: turnIdx, tool_name: call.toolName, error: 'not_registered' });
         continue;
       }
@@ -4196,23 +4202,12 @@ export async function toolLoop(opts: ToolLoopOpts): Promise<ToolLoopResult> {
       // Replay short-circuit: prior outcome wins, idempotent re-execute allowed.
       const prior = opts.replayState?.priorTools.get(gbrainToolUseId);
       if (prior?.status === 'complete') {
-        toolResultBlocks.push({
-          type: 'tool-result',
-          toolCallId: call.toolCallId,
-          toolName: call.toolName,
-          output: prior.output,
-        });
+        roundDoomStop = recordToolLoopResult(toolResultBlocks, call, prior.output, false, turnIdx, assistantMessageIdx, callIdx, opts.doomLoop);
         opts.onHeartbeat?.('tool_replay_complete', { turn_idx: turnIdx, tool_name: call.toolName });
         continue;
       }
       if (prior?.status === 'failed') {
-        toolResultBlocks.push({
-          type: 'tool-result',
-          toolCallId: call.toolCallId,
-          toolName: call.toolName,
-          output: prior.error ?? 'tool failed',
-          isError: true,
-        });
+        roundDoomStop = recordToolLoopResult(toolResultBlocks, call, prior.error ?? 'tool failed', true, turnIdx, assistantMessageIdx, callIdx, opts.doomLoop);
         opts.onHeartbeat?.('tool_replay_failed', { turn_idx: turnIdx, tool_name: call.toolName });
         continue;
       }
@@ -4226,30 +4221,22 @@ export async function toolLoop(opts: ToolLoopOpts): Promise<ToolLoopResult> {
 
       // Step 3: execute (side effect).
       opts.onHeartbeat?.('tool_called', { turn_idx: turnIdx, tool_name: call.toolName });
+      let settledOutput: unknown;
+      let settledIsError = false;
       try {
-        const output = await handler.execute(call.input, opts.abortSignal ?? new AbortController().signal);
+        settledOutput = await handler.execute(call.input, opts.abortSignal ?? new AbortController().signal);
         // Step 4: settle complete.
-        await opts.onToolCallComplete?.(gbrainToolUseId, output);
-        toolResultBlocks.push({
-          type: 'tool-result',
-          toolCallId: call.toolCallId,
-          toolName: call.toolName,
-          output,
-        });
+        await opts.onToolCallComplete?.(gbrainToolUseId, settledOutput);
         opts.onHeartbeat?.('tool_result', { turn_idx: turnIdx, tool_name: call.toolName });
       } catch (err) {
         if (isAIInvocationPolicyError(err)) throw err;
-        const errMsg = err instanceof Error ? err.message : String(err);
-        await opts.onToolCallFailed?.(gbrainToolUseId, errMsg);
-        toolResultBlocks.push({
-          type: 'tool-result',
-          toolCallId: call.toolCallId,
-          toolName: call.toolName,
-          output: errMsg,
-          isError: true,
-        });
-        opts.onHeartbeat?.('tool_failed', { turn_idx: turnIdx, tool_name: call.toolName, error: errMsg });
+        settledOutput = err instanceof Error ? err.message : String(err);
+        settledIsError = true;
+        await opts.onToolCallFailed?.(gbrainToolUseId, settledOutput as string);
+        opts.onHeartbeat?.('tool_failed', { turn_idx: turnIdx, tool_name: call.toolName, error: settledOutput });
       }
+      // Step 5: observe outside settlement error handling so tracker throws never overwrite status='complete'.
+      roundDoomStop = recordToolLoopResult(toolResultBlocks, call, settledOutput, settledIsError, turnIdx, assistantMessageIdx, callIdx, opts.doomLoop);
     }
 
     if (stopReason === 'aborted') break;
@@ -4258,17 +4245,29 @@ export async function toolLoop(opts: ToolLoopOpts): Promise<ToolLoopResult> {
     // persist-before-push mirrors onAssistantTurn's write-ordering: a crash
     // after this leaves a balanced transcript for the next resume.
     const userMessageIdx = messageIdx++;
-    await opts.onToolResultTurn?.(turnIdx, userMessageIdx, toolResultBlocks);
+    await opts.onToolResultTurn?.(turnIdx, userMessageIdx, toolResultBlocks, roundDoomStop ? { doomStop: roundDoomStop } : undefined);
     messages.push({ role: 'user', content: toolResultBlocks });
 
     turnIdx++;
+    if (roundDoomStop) {
+      terminalDoomStop = roundDoomStop;
+      stopReason = 'doom_loop';
+      break;
+    }
   }
 
   if (turnIdx >= maxTurns && stopReason === 'end') {
     stopReason = 'max_turns';
   }
 
-  return { finalText, totalTurns: turnIdx, totalUsage, stopReason, messages };
+  return {
+    finalText,
+    totalTurns: turnIdx,
+    totalUsage,
+    stopReason,
+    messages,
+    ...(terminalDoomStop ? { doomStop: terminalDoomStop } : {}),
+  };
 }
 
 // ---- Reranker (v0.35.0.0+) ----

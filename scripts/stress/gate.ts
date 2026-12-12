@@ -26,9 +26,10 @@ import { inert, restClient, type GitHubClient } from '../lib/gh-issue.ts';
 import { postgresArm } from '../check-postgres-lane-coverage.ts';
 import { armMode } from './plan.ts';
 import { readArmsList } from '../postgres-unit-arms.ts';
+import { defaultWeightsPath } from '../sharding.ts';
 import {
   DEFAULT_ITERATIONS, RACE_HUNT_DOCS, STRESS_DOCS, allTestFiles, changedFiles, expandHelper, iterationEstimateMs,
-  loadWeights, mineStressIterations, notStressedReason, STRESS_ITERATION_WEIGHTS, parseFileList, planShards, profileFor, redact, reproduceLine, validRef,
+  loadWeights, stressNeedsAddon, mineStressIterations, notStressedReason, STRESS_ITERATION_WEIGHTS, parseFileList, planShards, profileFor, redact, reproduceLine, validRef,
   type HelperExpansion, type NotStressed, type ProfileName, type Shard, type Weights,
 } from './plan.ts';
 
@@ -42,8 +43,8 @@ export const RACE_SHARD_BUDGET_MS = 55 * 60_000;
 export const RACE_BASE_SHARDS = 6;
 export const RACE_MAX_SHARDS = 12;
 export const RACE_MIN_ITERATIONS = 3;
-/** The 3-iteration floor alone may spill past RACE_MAX_SHARDS into a second group that queues behind the first (stress.yml max-parallel 12). */
-export const RACE_FLOOR_MAX_SHARDS = 24;
+/** The 3-iteration floor alone may spill past RACE_MAX_SHARDS into a second and third group of 12 that queue behind the first (stress.yml max-parallel 12). */
+export const RACE_FLOOR_MAX_SHARDS = 36;
 export const EXEMPTION_LABELS = ['master-red', 'flake', 'nightly-red'];
 const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const BOT = 'github-actions[bot]';
@@ -67,9 +68,9 @@ function liveKeyOnly(root: string): Set<string> {
   return new Set(existsSync(path) ? readFileSync(path, 'utf8').split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#')) : []);
 }
 
-function classify(root: string, files: string[], weights: Weights, unmeasured = 0.75): { stress: Array<PlanFile & { perIterationMs: number; setupMs: number }>; notStressed: NotStressed[] } {
+function classify(root: string, files: string[], weights: Weights, unmeasured = 0.75): { stress: Array<PlanFile & { perIterationMs: number; setupMs: number; addon: boolean; maxIterations?: number }>; notStressed: NotStressed[] } {
   const live = liveKeyOnly(root);
-  const stress: Array<PlanFile & { perIterationMs: number; setupMs: number }> = [];
+  const stress: Array<PlanFile & { perIterationMs: number; setupMs: number; addon: boolean; maxIterations?: number }> = [];
   const notStressed: NotStressed[] = [];
   for (const file of files) {
     if (!existsSync(join(root, file))) { notStressed.push({ file, reason: 'no such file at the head commit' }); continue; }
@@ -77,7 +78,8 @@ function classify(root: string, files: string[], weights: Weights, unmeasured = 
     if (reason) { notStressed.push({ file, reason }); continue; }
     const profile = profileFor(file, { armed: armMode(root, file).armed, postgres: true });
     const perIterationMs = iterationEstimateMs(file, profile.name, weights, unmeasured);
-    stress.push({ file, profile: profile.name, iterations: DEFAULT_ITERATIONS, estimateMs: 0, perIterationMs, setupMs: profile.prereq ? 180_000 : 0 });
+    stress.push({ file, profile: profile.name, iterations: DEFAULT_ITERATIONS, estimateMs: 0, perIterationMs, setupMs: profile.prereq ? 180_000 : 0, addon: stressNeedsAddon(file),
+      maxIterations: file === 'test/shadow-seed-pieces.test.ts' ? 5 : undefined });
   }
   return { stress, notStressed };
 }
@@ -162,8 +164,8 @@ export function raceHuntHelperImporters(root: string, since = '26 hours ago'): {
  * of 55 minutes, growing to 12 shards; past that, every file runs at least 3
  * iterations nightly and the spare capacity rotates by day so each file still
  * reaches 10 within the week. When even 3 iterations do not fit 12 shards,
- * every file runs 3 in up to 24 shards, the second 12 queued behind the
- * first. Listed files take the floor before helper importers, so a widely
+ * every file runs 3 in up to 36 shards, each further 12 queued behind the
+ * ones before. Listed files take the floor before helper importers, so a widely
  * imported helper can never push a listed arm out. Files are never dropped:
  * what does not fit is `unrun` and the job fails "race hunt over budget".
  */
@@ -411,8 +413,8 @@ export function buildReport(r: ReportInput): { summary: string; errors: string[]
     errors.push(`${missing.length} planned work item(s) left no receipt (shards: ${r.shardsResult}). Why: an unrun iteration is not a pass. Next: read the shard logs and re-run. Docs: ${docs}`);
   }
   if (plan.unrun.length) {
-    lines.push('### Race hunt over budget', '', `These files did not fit ${RACE_FLOOR_MAX_SHARDS} shards × ${RACE_SHARD_BUDGET_MS / 60_000} minutes at ${RACE_MIN_ITERATIONS} iterations and did not run:`, ...plan.unrun.map(f => `- \`${f}\``), '', `Next: speed up the slowest listed files or add a third shard group (RACE_FLOOR_MAX_SHARDS). Docs: ${docs}`, '');
-    errors.push(`race hunt over budget: ${plan.unrun.length} file(s) did not run (${plan.unrun.slice(0, 5).join(', ')}${plan.unrun.length > 5 ? ', …' : ''}). Why: files are never dropped silently. Next: speed up the slowest files or add a third shard group (RACE_FLOOR_MAX_SHARDS). Docs: ${docs}`);
+    lines.push('### Race hunt over budget', '', `These files did not fit ${RACE_FLOOR_MAX_SHARDS} shards × ${RACE_SHARD_BUDGET_MS / 60_000} minutes at ${RACE_MIN_ITERATIONS} iterations and did not run:`, ...plan.unrun.map(f => `- \`${f}\``), '', `Next: speed up the slowest listed files or add a shard group of 12 (RACE_FLOOR_MAX_SHARDS). Docs: ${docs}`, '');
+    errors.push(`race hunt over budget: ${plan.unrun.length} file(s) did not run (${plan.unrun.slice(0, 5).join(', ')}${plan.unrun.length > 5 ? ', …' : ''}). Why: files are never dropped silently. Next: speed up the slowest files or add a shard group of 12 (RACE_FLOOR_MAX_SHARDS). Docs: ${docs}`);
   }
   if (plan.notStressed.length) { lines.push('### Not stressed', ''); for (const n of plan.notStressed) lines.push(`- \`${n.file}\`: ${n.reason}`); lines.push(''); }
   const runtimeSkips = r.manifests.flatMap(m => m.files.filter(f => f.status === 'not-stressed'));
@@ -429,7 +431,7 @@ function arg(argv: string[], name: string): string | undefined { const i = argv.
 
 function writeOutputs(plan: Plan) {
   const out = process.env.GITHUB_OUTPUT;
-  const matrix = { include: plan.shards.map(s => ({ shard: s.index, work: JSON.stringify(s.items.map(({ file, first, count }) => ({ file, first, count }))) })) };
+  const matrix = { include: plan.shards.map(s => ({ shard: s.index, addon: s.items.some(i => stressNeedsAddon(i.file)), work: JSON.stringify(s.items.map(({ file, first, count }) => ({ file, first, count }))) })) };
   const lines = [`run=${plan.run}`, `count=${plan.shards.length}`, `matrix=${JSON.stringify(matrix)}`, `reason=${plan.reason.replace(/\n/g, ' ')}`];
   if (out) appendFileSync(out, `${lines.join('\n')}\n`);
 }
@@ -495,10 +497,11 @@ async function main(argv: string[]): Promise<number> {
     const logs = argv.slice(1);
     const mined = mineStressIterations(logs.map(path => readFileSync(path, 'utf8')));
     if (!mined.size) { console.error('mine-iterations: no stress iterations in the given logs'); return 1; }
-    const path = join(ROOT, STRESS_ITERATION_WEIGHTS);
+    const path = defaultWeightsPath('stress', ROOT);
+    mkdirSync(dirname(path), { recursive: true });
     const merged = new Map([...(existsSync(path) ? Object.entries(JSON.parse(readFileSync(path, 'utf8')) as Record<string, number>) : []), ...mined]);
     writeFileSync(path, `${JSON.stringify(Object.fromEntries([...merged].sort(([a], [b]) => (a < b ? -1 : 1))), null, 2)}\n`);
-    console.log(`stress iteration weights: ${mined.size} file(s) mined from ${logs.length} log(s) into ${STRESS_ITERATION_WEIGHTS} (${merged.size} total)`);
+    console.log(`stress iteration weights: ${mined.size} file(s) mined from ${logs.length} log(s) into ${path} (${merged.size} total)`);
     return 0;
   }
   console.error('usage: bun scripts/stress/gate.ts plan|report --mode gate|race-hunt [--plan <plan.json>] [--manifests <dir>] [--json <out>] | mine-iterations <stress-shard.log>…');

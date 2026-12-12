@@ -33,7 +33,8 @@ import {
   assertSourceInCallerScope,
 } from './context.ts';
 import { listWantedPages } from '../wanted-links-store.ts';
-import { privatePagesFilterForCaller } from '../search/private-visibility.ts';
+import { currentCallerAccess, privateLinkOriginFilterForCaller, privatePagesFilterForCaller } from '../search/private-visibility.ts';
+import { scopedRawRead } from './scoped-raw-read.ts';
 import type { OperationContext } from './contract.ts';
 import type { Link, PageReadPolicy } from '../types.ts';
 import { ALL_SOURCES } from '../source-id.ts';
@@ -187,6 +188,14 @@ const add_link: Operation = {
   cliHints: { name: 'link', aliases: ['link-add'], positional: ['from', 'to'] },
 };
 
+function requireNonemptySelector(ctx: OperationContext, op: string, param: string, value: unknown): void {
+  if (typeof value === 'string' && value.trim() === '') {
+    throw invalidParam(ctx, op, param, `${op}: omit ${param} for unrestricted selection or pass a non-empty value.`, {
+      example: param === 'link_source' ? 'manual' : 'mentions',
+    });
+  }
+}
+
 const remove_link: Operation = {
   name: 'remove_link',
   idempotent: true,
@@ -202,6 +211,8 @@ const remove_link: Operation = {
   mutating: true,
   scope: 'write',
   handler: async (ctx, p) => {
+    requireNonemptySelector(ctx, 'remove_link', 'link_type', p.link_type);
+    requireNonemptySelector(ctx, 'remove_link', 'link_source', p.link_source);
     enforceClientSlugFence(ctx, p.from as string, 'remove_link');
     if (ctx.dryRun) return { dry_run: true, action: 'remove_link', from: p.from, to: p.to };
     const writeSource = ctx.sourceId || 'default';
@@ -308,6 +319,7 @@ async function readLinkEdges(
   opName: 'get_links' | 'get_backlinks',
   direction: 'out' | 'in',
 ): Promise<{ links: Link[]; nextCursor?: string }> {
+  requireNonemptySelector(ctx, opName, 'link_type', p.link_type);
   const slug = p.slug as string;
   const { requested, policy } = await resolveLinkReadScope(ctx, p, opName);
   const temporal = await resolveEdgeTemporal(ctx, p, opName);
@@ -482,9 +494,48 @@ const list_link_sources: Operation = {
   description: 'Link provenances (e.g. markdown, manual) with their edge counts.',
   params: {},
   handler: async (ctx) => {
-    // Route through sourceScopeOpts so the read honors both scalar ctx.sourceId
-    // and federated ctx.auth.allowedSources (no cross-source provenance leak).
-    return ctx.engine.listLinkSources(sourceScopeOpts(ctx));
+    const policy = await readPolicyOpts(ctx);
+    const caller = currentCallerAccess();
+    if (ctx.remote === false && !caller.applyRemoteReadPolicy && !policy.excludePrivate) {
+      return ctx.engine.listLinkSources(sourceScopeOpts(ctx));
+    }
+    const scope = linkReadScopeOpts(ctx);
+    if (scope.sourceIds?.length === 0) return [];
+    const params: unknown[] = [];
+    const where: string[] = ['f.deleted_at IS NULL', 't.deleted_at IS NULL'];
+    let originScope = '';
+    if (scope.sourceIds && scope.sourceIds.length > 0) {
+      params.push(scope.sourceIds);
+      const p = `$${params.length}::text[]`;
+      where.push(`f.source_id = ANY(${p})`, `t.source_id = ANY(${p})`);
+      originScope = ` AND lo.source_id = ANY(${p})`;
+    } else if (scope.sourceId) {
+      params.push(scope.sourceId);
+      const p = `$${params.length}`;
+      where.push(`f.source_id = ${p}`, `t.source_id = ${p}`);
+      originScope = ` AND lo.source_id = ${p}`;
+    }
+    where.push(`(l.origin_page_id IS NULL OR EXISTS (SELECT 1 FROM pages lo WHERE lo.id = l.origin_page_id AND lo.deleted_at IS NULL${originScope}))`);
+    if (policy.excludePrivate) {
+      where.push(
+        privatePagesFilterForCaller('f'),
+        privatePagesFilterForCaller('t'),
+        privateLinkOriginFilterForCaller('l'),
+      );
+    }
+    const rows = await scopedRawRead<{ link_source: string | null; count: number }>(
+      ctx.engine,
+      scope,
+      `SELECT l.link_source, COUNT(*)::int AS count
+       FROM links l
+       JOIN pages f ON f.id = l.from_page_id
+       JOIN pages t ON t.id = l.to_page_id
+       WHERE ${where.join(' AND ')}
+       GROUP BY l.link_source
+       ORDER BY count DESC, l.link_source ASC NULLS LAST`,
+      params,
+    );
+    return rows.map((r) => ({ link_source: r.link_source, count: Number(r.count) }));
   },
   scope: 'read',
   cliHints: { name: 'link-sources' },
@@ -596,6 +647,7 @@ const traverse_graph: Operation = {
   handler: async (ctx, p) => {
     const slug = p.slug as string;
     if (p.hops !== undefined) return traverseChain(ctx, p, slug);
+    requireNonemptySelector(ctx, 'traverse_graph', 'link_type', p.link_type);
     const linkType = p.link_type as string | undefined;
     // #4666: remote callers (ctx.remote !== false — fail-closed) default to
     // direction=both, so a node with only INBOUND typed edges stops reading

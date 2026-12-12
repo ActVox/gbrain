@@ -40,10 +40,11 @@ import { effectiveConfidence } from '../core/facts/decay.ts';
 import { resolveEntitySlug } from '../core/entities/resolve.ts';
 import { loadConfig, isThinClient } from '../core/config.ts';
 import { RemoteMcpError } from '../core/remote-mcp-error.ts';
-import { readRecallCursor, writeCursor, writePagedCursor, type RecallCursor } from '../core/recall-cursor-state.ts';
+import { activeRemoteConnectionKey, readRecallCursor, writeCursor, writePagedCursor, type RecallCursor } from '../core/recall-cursor-state.ts';
 import { resolveSourceId, resolveSourceIdEngineFree, SourceTargetError } from '../core/source-resolver.ts';
 import { usageError } from '../cli/cli-error.ts';
 import { parseSinceParam, SINCE_GRAMMAR } from '../core/facts/since-parse.ts';
+import { formatDateBracket } from '../core/search/chunk-header.ts';
 
 // Same kebab-case shape gate the source-resolver applies. v0.32: applied
 // locally on thin-client where the canonical resolver's assertSourceExists
@@ -237,10 +238,10 @@ export function parseFlags(args: string[]): ParsedFlags {
   return out;
 }
 
-/** Only `--query`/`--budget-tokens` without --budget-policy or --question runs the recall op in-process; every other form has a thin-client path. */
+/** Every recall form (including `--query` and `--budget-tokens`) routes on a thin client. Still parses/validates flags. */
 export function recallNeedsLocalEngine(args: string[]): boolean {
-  const flags = parseFlags(args);
-  return flags.budgetPolicy === null && flags.question === null && (flags.query !== null || flags.budgetTokens !== null);
+  parseFlags(args);
+  return false;
 }
 
 export function validateAndNormalizeFlags(flags: ParsedFlags): void {
@@ -333,12 +334,13 @@ Options: --limit N, --include-expired, --json, --as-context, --source <id>,
 Withdraw a fact with gbrain forget <fact-id>.
 `;
 
-export async function runRecall(engine: BrainEngine, args: string[]): Promise<void> {
+export async function runRecall(engine: BrainEngine, args: string[], opts?: { timeoutMs?: number }): Promise<void> {
   if (args.includes('--help') || args.includes('-h')) { process.stdout.write(RECALL_HELP); return; }
   const flags = parseFlags(args);
+  const routing = callerRouting(opts?.timeoutMs);
   if (isOneShotRecall(flags)) {
     try {
-      await renderRecallVerbResult(flags, await oneShotRecallResult(engine, flags));
+      await renderRecallVerbResult(flags, await oneShotRecallResult(engine, flags, routing));
     } catch (error) {
       await reportOneShotRecallError(error, flags);
     }
@@ -361,7 +363,11 @@ export async function runRecall(engine: BrainEngine, args: string[]): Promise<vo
   // MEMORY_VERBS v1 [c4]: the verb params route through the recall OP so the
   // CLI and MCP exercise the same arm (query/budget packing/superset envelope).
   if (flags.query !== null || flags.budgetTokens !== null || flags.question !== null) {
-    await renderRecallVerbResult(flags, await recallVerbResult(engine, flags, sourceId));
+    try {
+      await renderRecallVerbResult(flags, await recallVerbResult(engine, flags, sourceId, routing));
+    } catch (error) {
+      await reportOneShotRecallError(error, flags);
+    }
     return;
   }
 
@@ -374,10 +380,10 @@ export async function runRecall(engine: BrainEngine, args: string[]): Promise<vo
 }
 
 /** The caller's GBRAIN_SOURCE and cwd for source resolution; the warm CLI socket passes the CLI's, never the serve's. */
-export interface RecallRouting { cwd: string; env: string | undefined }
+export interface RecallRouting { cwd: string; env: string | undefined; timeoutMs?: number }
 
-function callerRouting(): RecallRouting {
-  return { cwd: process.cwd(), env: process.env.GBRAIN_SOURCE };
+function callerRouting(timeoutMs?: number): RecallRouting {
+  return { cwd: process.cwd(), env: process.env.GBRAIN_SOURCE, ...(timeoutMs !== undefined ? { timeoutMs } : {}) };
 }
 
 /** MEMORY_VERBS v1 one-shot recall (`--budget-policy` or `--question`). */
@@ -409,7 +415,7 @@ export async function oneShotRecallResult(engine: BrainEngine, flags: ParsedFlag
   const thinClient = isThinClient(loadConfig());
   const sourceId = resolveSourceIdEngineFree(flags.sourceExplicit ? flags.source : null, routing.cwd, { env: routing.env })
     ?? (thinClient ? undefined : await resolveSourceId(engine, null, routing.cwd, { env: routing.env }));
-  return recallVerbResult(engine, flags, sourceId);
+  return recallVerbResult(engine, flags, sourceId, routing);
 }
 
 /** How a one-shot recall failure is reported (exit code and envelope); rethrows what it does not own. */
@@ -441,16 +447,16 @@ export async function recallVerbForCaller(engine: BrainEngine, args: string[], r
   const flags = parseFlags(args);
   if (!isRecallVerbForm(flags)) return null;
   if (isOneShotRecall(flags)) return oneShotRecallResult(engine, flags, routing);
-  return recallVerbResult(engine, flags, await resolveSourceForRecall(engine, flags.source, false, flags.sourceExplicit, routing));
+  return recallVerbResult(engine, flags, await resolveSourceForRecall(engine, flags.source, false, flags.sourceExplicit, routing), routing);
 }
 
 export type RecallVerbResult = {
-  facts: Array<{ fact_id: string; fact: string; kind: string; entity_slug: string | null; provenance: string; relevance?: number; rank_score?: number; contested?: { fact_id?: string } }>;
+  facts: Array<{ fact_id: string; source_id?: string; fact: string; kind: string; entity_slug: string | null; provenance: string; relevance?: number; rank_score?: number; contested?: { fact_id?: string } }>;
   facts_order?: 'relevance' | 'newest';
   facts_groups?: Array<{ source_id: string; entity_slug: string | null; fact_ids: string[] }>;
   entity_unspecified?: { candidates: Array<{ source_id: string; entity_slug: string }>; suggestion: string };
   facts_degraded?: { reason?: string; unembedded?: number };
-  results?: Array<{ slug: string; title: string | null; evidence: string; chunk: string | null }>;
+  results?: Array<{ slug: string; source_id?: string; title: string | null; evidence: string; chunk: string | null; effective_date?: string | null; effective_date_source?: string | null }>;
   search_degraded?: string;
   /** GBRA-200: the degraded stamp (CLI only; MCP carries it as `_meta.degraded`). */
   degraded?: DegradedStamp;
@@ -465,18 +471,41 @@ export type RecallVerbResult = {
  * prints facts + search results with the budget footer. `--json` prints the
  * raw envelope.
  */
-async function recallVerbResult(engine: BrainEngine, flags: ParsedFlags, sourceId?: string): Promise<RecallVerbResult> {
+async function recallVerbResult(engine: BrainEngine, flags: ParsedFlags, sourceId?: string, routing: RecallRouting = callerRouting()): Promise<RecallVerbResult> {
   const { operationsByName } = await import('../core/operations.ts');
   const { degradedStampFor } = await import('../core/degraded-stamp.ts');
   const op = operationsByName['recall'];
   // GBRA-200: the stamp reads the op's retrieval stages and degraded notices.
   let retrieval: Record<string, unknown> | null = null;
   const notices: Notice[] = [];
+  const cfg = loadConfig() || { engine: 'pglite' as const };
+  const thinClient = isThinClient(cfg);
+  if (thinClient && flags.sourceExplicit) {
+    const selector = flags.source ?? '';
+    if (!SOURCE_ID_RE.test(selector)) {
+      const { verbError } = await import('../core/operations.ts');
+      throw verbError(
+        'invalid_params',
+        'recall requires a concrete source id matching [a-z0-9-]{1,32}.',
+        'Choose a registered source id, or omit the source selector to use your existing scope.',
+        'source_id',
+      );
+    }
+  }
+  const pinnedSource = resolveSourceIdEngineFree(flags.sourceExplicit ? flags.source : null, routing.cwd, { env: routing.env });
+  const pinnedByCaller = flags.sourceExplicit || pinnedSource !== null;
+  const effectiveSourceId = thinClient ? (pinnedSource ?? sourceId) : (sourceId ?? pinnedSource ?? undefined);
+  const localFederated = pinnedByCaller || thinClient
+    ? undefined
+    : await (await import('../core/source-resolver.ts')).localFederatedSourceIds(engine, sourceId ?? 'default', 'seed_default').catch(async err => {
+        (await import('../core/engine-capability-refusal.ts')).rethrowCapabilityRefusal(err);
+        return undefined;
+      });
   const ctx = {
     engine,
     emitResponseMeta: (key: string, value: unknown) => { if (key === 'retrieval' && value && typeof value === 'object') retrieval = value as Record<string, unknown>; },
     emitNotice: (notice: Notice | null | undefined) => { if (notice) notices.push(notice); },
-    config: loadConfig() || { engine: 'pglite' as const },
+    config: cfg,
     logger: {
       info: (m: string) => process.stderr.write(`[info] ${m}\n`),
       warn: (m: string) => process.stderr.write(`[warn] ${m}\n`),
@@ -485,6 +514,7 @@ async function recallVerbResult(engine: BrainEngine, flags: ParsedFlags, sourceI
     dryRun: false,
     remote: false as const,
     sourceId: sourceId ?? 'default',
+    ...(localFederated ? { localFederatedSourceIds: localFederated } : {}),
   };
   const oneShot = flags.budgetPolicy !== null || flags.question !== null;
   const params = {
@@ -497,9 +527,9 @@ async function recallVerbResult(engine: BrainEngine, flags: ParsedFlags, sourceI
     ...(flags.grep ? { grep: flags.grep } : {}),
     include_expired: flags.includeExpired,
     limit: flags.limit,
-    ...(oneShot ? {
+    ...(oneShot || thinClient ? {
       ...(flags.budgetPolicy !== null ? { budget_policy: flags.budgetPolicy } : {}),
-      ...(sourceId !== undefined ? { source_id: sourceId } : {}),
+      ...(pinnedByCaller && effectiveSourceId !== undefined ? { source_id: effectiveSourceId } : {}),
       ...(flags.sessionId ? { session_id: flags.sessionId } : {}),
       ...(flags.supersessions ? { supersessions: true } : {}),
       ...(flags.pending ? { include_pending: true } : {}),
@@ -508,15 +538,28 @@ async function recallVerbResult(engine: BrainEngine, flags: ParsedFlags, sourceI
   const stamped = (result: RecallVerbResult, stamp: RecallVerbResult['degraded'] | null): RecallVerbResult => (stamp ? { ...result, degraded: stamp } : result);
   if (process.env.GBRAIN_ENFORCED_MEMBER !== undefined) { // GST-2476 G2: read as the enforced member's stdio server would answer
     const { enforcedRead } = await import('../cli/enforced-member.ts');
-    const result = await enforcedRead(engine, 'recall', 'recall', params, { sourceId: ctx.sourceId, config: ctx.config }) as RecallVerbResult;
-    return stamped(result, degradedStampFor('recall', result, null, []));
+    const result = await enforcedRead(engine, 'recall', 'recall', params, {
+      sourceId: ctx.sourceId,
+      ...(localFederated ? { localFederatedSourceIds: localFederated } : {}),
+      config: ctx.config,
+      retrieval: (m: unknown) => { if (m && typeof m === 'object') retrieval = m as Record<string, unknown>; },
+    }) as RecallVerbResult;
+    return stamped(result, degradedStampFor('recall', result, { retrieval }, []));
   }
-  if (!oneShot || !isThinClient(ctx.config)) {
+  if (!thinClient) {
     const result = await op.handler(ctx, params) as RecallVerbResult;
     return stamped(result, degradedStampFor('recall', result, { retrieval }, notices));
   }
   const { callRemoteTool, extractResponseMeta, unpackToolResult } = await import('../core/mcp-client.ts');
-  const raw = await askWithoutUndatedOnRefusal(params, p => callRemoteTool(ctx.config, 'recall', p, { timeoutMs: 30_000 }));
+  const { ignoredRemoteParams } = await import('../core/remote-mcp-error.ts');
+  const raw = await askWithoutUndatedOnRefusal(params, p => callRemoteTool(ctx.config, 'recall', p, { timeoutMs: routing.timeoutMs ?? 30_000 }));
+  const ignored = ignoredRemoteParams(raw);
+  if (ignored.includes('source_id') && (params as Record<string, unknown>).source_id !== undefined) {
+    throw new Error('the brain host does not support source_id on recall; upgrade the host (gbrain upgrade on the brain host)');
+  }
+  for (const name of ignored) {
+    if (name in op.params) process.stderr.write(`[gbrain] warning: the brain host ignored parameter "${name}" on recall; upgrade the host to use it.\n`);
+  }
   const result = unpackToolResult(raw) as RecallVerbResult;
   const meta = extractResponseMeta(raw);
   return stamped(result, (meta?.degraded as RecallVerbResult['degraded'] | undefined) ?? degradedStampFor('recall', result, meta, []));
@@ -549,7 +592,7 @@ export async function renderRecallVerbResult(flags: ParsedFlags, result: RecallV
   if (result.facts.length) {
     lines.push(result.facts_order === 'relevance' ? 'Facts (ranked by relevance to the question):' : 'Facts:');
     const factLine = (f: RecallVerbResult['facts'][number], indent: string) =>
-      `${indent}#${f.fact_id} [${f.kind}]${f.entity_slug ? ` (${f.entity_slug})` : ''} ${f.fact} — ${f.provenance}${typeof f.relevance === 'number' ? ` (relevance ${f.relevance.toFixed(2)})` : ''}${f.contested?.fact_id ? ` (contested by #${f.contested.fact_id})` : ''}`;
+      `${indent}#${f.fact_id} [${f.kind}]${f.source_id ? ` [${f.source_id}]` : ''}${f.entity_slug ? ` (${f.entity_slug})` : ''} ${f.fact} — ${f.provenance}${typeof f.relevance === 'number' ? ` (relevance ${f.relevance.toFixed(2)})` : ''}${f.contested?.fact_id ? ` (contested by #${f.contested.fact_id})` : ''}`;
     const byId = new Map(result.facts.map(f => [f.fact_id, f]));
     if (result.facts_groups?.length) {
       for (const g of result.facts_groups) {
@@ -564,7 +607,7 @@ export async function renderRecallVerbResult(flags: ParsedFlags, result: RecallV
   if (result.results?.length) {
     lines.push('Pages:');
     for (const r of result.results) {
-      lines.push(`  ${r.slug} [${r.evidence}] ${r.title ?? ''}`);
+      lines.push(`  ${r.source_id ? `[${r.source_id}] ` : ''}${r.slug} [${r.evidence}]${formatDateBracket(r)} ${r.title ?? ''}`);
       if (r.chunk) lines.push(`    ${r.chunk.replace(/\s+/g, ' ').slice(0, 160)}`);
     }
   }
@@ -698,12 +741,8 @@ async function splitMayMatch(engine: BrainEngine, sourceId: string, names: strin
   const tokens = [...new Set(names.map(n => slugify(n)).filter(Boolean))];
   if (!tokens.length) return false;
   try {
-    const rows = await engine.executeRaw(
-      `SELECT 1 FROM facts WHERE source_id = $1 AND entity_slug ~ ANY($2::text[])
-       UNION ALL SELECT 1 FROM page_aliases WHERE source_id = $1 AND alias_norm = ANY($3::text[])
-       LIMIT 1`,
-      [sourceId, tokens.map(t => `(^|/)${t}(-|$)`), [...new Set(names.map(n => normalizeAlias(n)).filter(Boolean))]]);
-    return rows.length > 0;
+    return await engine.factsOrAliasesMayMatch(sourceId, tokens,
+      [...new Set(names.map(n => normalizeAlias(n)).filter(Boolean))]);
   } catch {
     return true;
   }
@@ -1127,11 +1166,18 @@ async function runWatchLoop(
   }
 
   try {
+    let activeConnKey = activeRemoteConnectionKey();
     let priorTickStart: RecallCursor = readRecallCursor(sourceId, 'watch') ?? wallClockCursor(defaultCursorStart());
 
     const effectiveFlags: ParsedFlags = { ...flags, sinceLastRun: true };
 
     while (!sigintReceived) {
+      const nextConnKey = activeRemoteConnectionKey();
+      if (nextConnKey !== activeConnKey) {
+        activeConnKey = nextConnKey;
+        priorTickStart = readRecallCursor(sourceId, 'watch') ?? wallClockCursor(defaultCursorStart());
+        process.stderr.write('[recall watch] active remote connection changed; resetting watch cursor to current connection\n');
+      }
       if (isTty) {
         process.stdout.write('\x1b[2J\x1b[H');
         process.stdout.write(
@@ -1204,7 +1250,7 @@ function remoteFactToRow(o: Record<string, unknown>): FactRow {
   };
   return {
     id: Number(o.id),
-    source_id: typeof o.source === 'string' ? o.source : 'default',
+    source_id: typeof o.source_id === 'string' ? o.source_id : 'default',
     fact: String(o.fact ?? ''),
     kind: (o.kind as FactKind) ?? 'fact',
     entity_slug: typeof o.entity_slug === 'string' ? o.entity_slug : null,
@@ -1229,6 +1275,7 @@ function remoteFactToRow(o: Record<string, unknown>): FactRow {
 function factRowToJson(r: FactRow): Record<string, unknown> {
   return {
     id: r.id,
+    source_id: r.source_id,
     fact: r.fact,
     kind: r.kind,
     entity_slug: r.entity_slug,
@@ -1334,7 +1381,12 @@ export async function runForget(engine: BrainEngine | (() => Promise<BrainEngine
     const delegated = await maybeDelegateLocalOperation('forget', params, cfg, {
       brain: cli.brain, source, timeoutMs: cli.timeoutMs ?? undefined,
     });
-    let result: { id: string; expired: boolean; similar_active?: { candidates?: Array<{ fact_id: string; similarity: number }>; next?: string } };
+    let result: {
+      id: string;
+      expired: boolean;
+      similar_active?: { candidates?: Array<{ fact_id: string; similarity: number }>; next?: string };
+      stale_compiled_views?: Array<{ path: string; command: string; cwd: string }>;
+    };
     if (delegated.handled) result = delegated.result as typeof result;
     else {
       const connected = typeof engine === 'function' ? await engine() : engine;
@@ -1351,8 +1403,12 @@ export async function runForget(engine: BrainEngine | (() => Promise<BrainEngine
         process.stdout.write(`Close matches still active: ${similar.candidates.map(c => `#${c.fact_id} (${c.similarity})`).join(', ')}\n`);
       }
       if (similar?.next) {
-        const { agentBlock } = await import('../core/agent-markers.ts');
-        process.stderr.write(agentBlock({ next: similar.next }));
+        const [{ directiveBlock }, { isHumanStderr }] = await Promise.all([import('../core/agent-markers.ts'), import('../core/interaction.ts')]);
+        process.stderr.write(directiveBlock({ next: similar.next }, { human: isHumanStderr() }));
+      }
+      if (Array.isArray(result.stale_compiled_views) && result.stale_compiled_views.length > 0) {
+        const { formatStaleCompiledViewsWarning } = await import('../core/context/compiled-core.ts');
+        process.stderr.write(formatStaleCompiledViewsWarning(result.stale_compiled_views));
       }
     }
   } catch (error) {
@@ -1406,10 +1462,11 @@ function renderHumanList(rows: FactRow[]): string {
   const parts: string[] = [];
   for (const r of rows) {
     const icon = KIND_ICON[r.kind];
+    const src = r.source_id ? `[${r.source_id}] ` : '';
     const tag = r.entity_slug ? `[${r.entity_slug}] ` : '';
     const conf = effectiveConfidence(r).toFixed(2);
     const expired = r.expired_at ? ' (expired)' : '';
-    parts.push(`${icon} id=${r.id} ${tag}${r.fact} (${r.kind}, conf ${conf})${expired}`);
+    parts.push(`${icon} id=${r.id} ${src}${tag}${r.fact} (${r.kind}, conf ${conf})${expired}`);
   }
   return parts.join('\n') + '\n';
 }

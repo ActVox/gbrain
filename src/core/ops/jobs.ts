@@ -160,16 +160,20 @@ function noWorkerSurface(ctx: OperationContext, e: NoEmbedBackfillWorkerSurfaceE
     { fix: known ? fix : { ...fix, inputs: [{ name: 'source-id', how: 'The source to embed (`gbrain sources list` shows them).' }] } });
 }
 
+export const REMOTE_SUBMIT_QUEUE = 'default';
+/** Non-urgent priority floor for remote submit_job calls so remote admins cannot preempt host priority-0 maintenance. */
+export const REMOTE_SUBMIT_PRIORITY = 10;
+
 const submit_job: Operation = {
   name: 'submit_job',
   idempotent: false,
   outputRedaction: { exempt: 'admin-scoped job introspection: job params and results are operator data, not retrieved brain text' },
-  description: 'Submit a background job. Remote callers may submit sync, import, lint or lint-fix for their authenticated filesystem source. Other kinds require local CLI or a dedicated operation.',
+  description: 'Submit a background job. Non-idempotent — before retrying after an ambiguous error, inspect list_jobs first. Remote callers may submit sync, import, lint or lint-fix for their authenticated filesystem source (queue is clamped to "default" and priority to non-urgent 10). Other kinds require local CLI or a dedicated operation.',
   params: {
     name: { type: 'string', required: true, description: 'Remote job type: sync, import, lint, or lint-fix. Local CLI also supports other registered types.' },
     data: { type: 'object', description: 'Remote sync accepts optional pull/noPull (one boolean); other remote jobs accept no parameters. Source and paths are derived from the grant.' },
-    queue: { type: 'string', description: 'Queue name (default: "default")' },
-    priority: { type: 'number', description: 'Priority (0 = highest, default: 0)' },
+    queue: { type: 'string', description: 'Queue name (default: "default"; clamped to "default" for remote callers)' },
+    priority: { type: 'number', description: 'Priority (0 = highest, default: 0; clamped to 10 for remote callers so host priority-0 maintenance is never preempted)' },
     max_attempts: { type: 'number', description: 'Max retry attempts (default: 3)' },
     delay: { type: 'number', description: 'Delay in ms before eligible' },
     timeout_ms: { type: 'number', description: 'Per-job wall-clock timeout in ms; aborted job goes to dead' },
@@ -178,7 +182,7 @@ const submit_job: Operation = {
   mutating: true,
   scope: 'admin',
   handler: async (ctx, p) => {
-    const name = typeof p.name === 'string' ? p.name.trim() : '';
+    let name = typeof p.name === 'string' ? p.name.trim() : '';
     let jobData = { ...((p.data as Record<string, unknown>) || {}) };
     const remoteSubmission = ctx.remote !== false ? await prepareRemoteJob(ctx, name, p.data) : undefined;
     if (remoteSubmission) jobData = remoteSubmission.data;
@@ -236,19 +240,25 @@ const submit_job: Operation = {
       validateShellJobParams(jobData);
     }
 
+    const { APPROVED_PURGE_JOB } = await import('../minions/handlers/purge.ts');
+    const enqueue = (jobName: string, data: Record<string, unknown>) => queue.add(jobName, data, {
+      queue: ctx.remote === false ? ((p.queue as string) || 'default') : REMOTE_SUBMIT_QUEUE,
+      priority: ctx.remote === false ? ((p.priority as number) || 0) : REMOTE_SUBMIT_PRIORITY,
+      max_attempts: (p.max_attempts as number) || 3,
+      delay: (p.delay as number) || undefined,
+      timeout_ms: (p.timeout_ms as number) || undefined,
+      // #4145 [CEO-F7/R2-6]: range enforcement lives in queue.add's
+      // clampLockDurationMs (ParamDef has no min/max support; wrong TYPE is
+      // rejected by the shared number validation upstream of this handler).
+      lock_duration_ms: (p.lock_duration_ms as number) || undefined,
+    }, trusted);
     const job = await (async () => {
       try {
-        return await queue.add(name, jobData, {
-          queue: (p.queue as string) || 'default',
-          priority: (p.priority as number) || 0,
-          max_attempts: (p.max_attempts as number) || 3,
-          delay: (p.delay as number) || undefined,
-          timeout_ms: (p.timeout_ms as number) || undefined,
-          // #4145 [CEO-F7/R2-6]: range enforcement lives in queue.add's
-          // clampLockDurationMs (ParamDef has no min/max support; wrong TYPE is
-          // rejected by the shared number validation upstream of this handler).
-          lock_duration_ms: (p.lock_duration_ms as number) || undefined,
-        }, trusted);
+        // GST-4183: a purge's policy guard runs last, so no refusal before the enqueue spends the owner's approval.
+        if ((name === 'purge' || name === APPROVED_PURGE_JOB) && ctx.remote === false) {
+          return await (await import('../persistence/purge-deleted.ts')).enqueueGuardedPurge(ctx.engine, jobData, (n, d) => { name = n; jobData = d; return enqueue(n, d); });
+        }
+        return await enqueue(name, jobData);
       } catch (e) {
         return translateAdmissionError(e);
       }
@@ -381,11 +391,11 @@ const submit_agent: Operation = {
   name: 'submit_agent',
   idempotent: false,
   outputRedaction: { exempt: 'admin-scoped job introspection: job params and results are operator data, not retrieved brain text' },
-  description: 'Submit an agent job (agent scope; tools and budget bound to your client). Poll get_agent_job.',
+  description: 'Submit an agent job (agent scope; client-bound tools and budget). Poll get_agent_job.',
   params: {
     prompt: { type: 'string', description: 'Task prompt.', required: true },
     model: { type: 'string', description: 'provider:model (default: subagent tier).', fullSurfaceOnly: true },
-    allowed_tools: { type: 'array', description: 'Subset of your bound tools.', items: { type: 'string' } },
+    allowed_tools: { type: 'array', description: 'Subset of bound tools.', items: { type: 'string' } },
     allowed_slug_prefixes: { type: 'array', description: 'Subset of your write prefixes.', items: { type: 'string' }, fullSurfaceOnly: true },
     max_turns: { type: 'number', description: 'Default 20, max 100.', fullSurfaceOnly: true },
     queue: { type: 'string', description: 'Default "default".', fullSurfaceOnly: true },
@@ -766,9 +776,9 @@ const cancel_job: Operation = {
   name: 'cancel_job',
   idempotent: false,
   outputRedaction: { exempt: 'admin-scoped job introspection: job params and results are operator data, not retrieved brain text' },
-  description: 'Cancel a waiting, active or delayed job you may manage. Needs admin scope.',
+  description: 'Cancel a waiting, active or delayed job you may manage (admin).',
   params: {
-    id: { type: 'number', description: 'Job id.', required: true },
+    id: { type: 'number', description: 'ID.', required: true },
   },
   mutating: true,
   scope: 'admin',
@@ -905,6 +915,8 @@ const replay_job: Operation = {
     const prior = await queue.getJob(p.id as number);
     if (!prior) throw jobNotFound('Job not found');
     await assertRemoteJobControl(ctx, prior, p.data_overrides);
+    const { APPROVED_PURGE_JOB } = await import('../minions/handlers/purge.ts');
+    if ((prior.name === 'purge' || prior.name === APPROVED_PURGE_JOB) && ctx.remote === false) await (await import('../persistence/purge-deleted.ts')).guardPurgeReplay(ctx.engine, prior, p.data_overrides as Record<string, unknown> | undefined);
     const job = await queue.replayJob(p.id as number, p.data_overrides as Record<string, unknown> | undefined);
     if (!job) throw jobStateError(p.id, `Job not found or not in terminal state: ${p.id}`, 'Only completed, failed or dead jobs can be replayed.');
     return { id: job.id, name: job.name, status: job.status, source_id: p.id };

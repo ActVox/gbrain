@@ -6,7 +6,8 @@
  *   - every `search` reports `keyword_total` / `keyword_truncated`: distinct
  *     pages matching the strict keyword query under the call's filters and
  *     visibility (engine.countKeywordPages, never the OR-of-terms retry or a
- *     capped pool), counted in parallel with the search under a deadline and
+ *     capped pool), counted in parallel with the search under a deadline (a
+ *     CJK count once the search settles, #10613) and
  *     capped at 10,000 ("10000+"); a count that misses its deadline is the
  *     `keyword_count_unavailable` degraded stage, never a number;
  *   - `match: "keyword"` enumerates exactly that set at page grain in
@@ -33,6 +34,7 @@ import { hasCJK } from '../cjk.ts';
 import { loadConfigWithEngine } from '../config.ts';
 import { resolveCjkKeywordDeadlineMs } from './cjk-keyword-deadline.ts';
 import { resolveSearchDateBounds } from './date-bounds.ts';
+import { requestSignal, withRequestSignal } from '../request-signal.ts';
 
 export type SearchMatch = 'hybrid' | 'keyword';
 
@@ -49,7 +51,7 @@ export const KEYWORD_COUNT_TIMEOUT_MS = 2_000;
 export const KEYWORD_COUNT_GRACE_MS = 250;
 
 /** Params a keyword `next` carries over unchanged. */
-const CARRIED_PARAMS = ['limit', 'types', 'source_id', 'snippet_chars', 'return_unit', 'return_window', 'token_budget', 'fields'] as const;
+const CARRIED_PARAMS = ['limit', 'types', 'source_id', 'snippet_chars', 'return_unit', 'return_window', 'token_budget', 'fields', 'include_meta'] as const;
 
 /** `names`: the entity names a first page ORed into the query, so later pages still mark rows found only under another name. */
 interface KeywordCursor extends KeywordPageAfter { shown: number; names?: string[] }
@@ -124,15 +126,25 @@ let countErrorLogged = false;
  * unavailable, never a number. The deadline is `floorMs`, or `searchDone`
  * settling plus KEYWORD_COUNT_GRACE_MS when that is later.
  */
-export async function countKeywordMatches(engine: BrainEngine, query: string, opts: SearchOpts, floorMs = KEYWORD_COUNT_TIMEOUT_MS, searchDone?: Promise<unknown>): Promise<KeywordCount> {
+export async function countKeywordMatches(engine: BrainEngine, query: string, opts: SearchOpts & { timeoutMs?: number }, floorMs = KEYWORD_COUNT_TIMEOUT_MS, searchDone?: Promise<unknown>): Promise<KeywordCount> {
   const timers: Array<ReturnType<typeof setTimeout>> = [];
-  const sleep = (ms: number) => new Promise<void>(resolve => { timers.push(setTimeout(resolve, ms)); });
+  let settled = false;
+  const sleep = (ms: number) => new Promise<void>(resolve => {
+    if (settled) return;
+    timers.push(setTimeout(resolve, ms));
+  });
+  const cancel = new AbortController();
+  const parentSignal = requestSignal();
+  const countSignal = parentSignal ? AbortSignal.any([parentSignal, cancel.signal]) : cancel.signal;
   const searchGrace = searchDone ? searchDone.then(() => {}, () => {}).then(() => sleep(KEYWORD_COUNT_GRACE_MS)) : undefined;
-  const deadline = Promise.all([sleep(floorMs), searchGrace]).then((): KeywordCount => ({ unavailable: 'timeout' }));
-  const count = engine.countKeywordPages(query, opts)
+  const deadline = Promise.all([sleep(floorMs), searchGrace]).then((): KeywordCount => {
+    if (!settled) cancel.abort(new Error('keyword count deadline'));
+    return { unavailable: 'timeout' };
+  });
+  const count = withRequestSignal(countSignal, () => engine.countKeywordPages(query, opts))
     .then((n): KeywordCount => ({ total: Math.min(n, KEYWORD_COUNT_CAP), capped: n > KEYWORD_COUNT_CAP }))
     .catch((e): KeywordCount => {
-      if (isTimeout(e)) return { unavailable: 'timeout' };
+      if (countSignal.aborted || isTimeout(e)) return { unavailable: 'timeout' };
       if (!countErrorLogged) {
         countErrorLogged = true;
         const code = (e as { code?: unknown } | null)?.code;
@@ -143,6 +155,7 @@ export async function countKeywordMatches(engine: BrainEngine, query: string, op
   try {
     return await Promise.race([count, deadline]);
   } finally {
+    settled = true;
     for (const t of timers) clearTimeout(t);
   }
 }
@@ -151,12 +164,22 @@ export async function countKeywordMatches(engine: BrainEngine, query: string, op
  * The hybrid path's count, started before the search so both run at once.
  * Types expand the way hybridSearch expands them; a filter that expands to
  * nothing matches nothing.
+ *
+ * #10613: a CJK count is the same unindexed LIKE scan as the bounded CJK
+ * keyword arm, so beside the search it made the arm miss its deadline. It
+ * starts once the search settles instead, under the same deadline, and its
+ * statement is bounded by the wait left, so it never outlives the response.
  */
 export function startKeywordCount(engine: BrainEngine, query: string, types: string[] | undefined, opts: SearchOpts, searchDone?: Promise<unknown>): Promise<KeywordCount> {
+  const started = performance.now();
   return (async (): Promise<KeywordCount> => {
     const expanded = types ? (await expandEngineTypeFilters(engine, { types, ...opts })).types : undefined;
     if (expanded?.length === 0) return { total: 0, capped: false };
-    return countKeywordMatches(engine, query, { ...opts, ...(expanded ? { types: expanded } : {}) }, KEYWORD_COUNT_TIMEOUT_MS, searchDone);
+    const countOpts = { ...opts, ...(expanded ? { types: expanded } : {}) };
+    if (!searchDone || !hasCJK(query)) return countKeywordMatches(engine, query, countOpts, KEYWORD_COUNT_TIMEOUT_MS, searchDone);
+    await searchDone.then(() => {}, () => {});
+    const waitMs = Math.max(KEYWORD_COUNT_TIMEOUT_MS - (performance.now() - started), KEYWORD_COUNT_GRACE_MS);
+    return countKeywordMatches(engine, query, { ...countOpts, timeoutMs: waitMs }, waitMs);
   })().catch((): KeywordCount => ({ unavailable: 'error' }));
 }
 

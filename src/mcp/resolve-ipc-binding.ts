@@ -23,6 +23,12 @@ import type { Server } from 'node:net';
 import type { BrainEngine } from '../core/engine.ts';
 import { loadConfig } from '../core/config.ts';
 import {
+  CONTEXT_PACK_SERVER_BUDGET_MS,
+  REMOTE_CONTEXT_PACK_SERVER_BUDGET_MS,
+  REMOTE_TURN_CONTEXT_SERVER_BUDGET_MS,
+  TURN_CONTEXT_SERVER_BUDGET_MS,
+  isRemotePostgresConfig,
+  isRemotePostgresUrl,
   resolveSocketPathForConfig,
   startResolveIpcServer,
   ensureIpcSecretForConfig,
@@ -38,7 +44,6 @@ import { attachBrief, briefEnabled, BRIEF_MAX_BYTES, recordBriefDelivered, turnB
 
 const turnBriefClock = (now = Date.now()): BriefClock => ({ now, stopAt: now + TURN_BRIEF_CUTOFF_MS });
 import { proactiveEligibility } from '../core/eligibility/registry.ts';
-import { readHotMemorySessionOnly } from '../core/facts/meta-hook.ts';
 import { makeContextPackIpcHandler } from './context-pack-handler.ts';
 import { logBriefDeliveryFireAndForget, logTurnContextDeliveryFireAndForget } from '../core/context/volunteer-events.ts';
 import { persistenceSocketPathForConfig, startPersistenceIpcServer, type PersistenceIpcProvider, type PersistenceIpcBinding } from '../core/persistence/ipc.ts';
@@ -58,6 +63,27 @@ export interface ResolveIpcBinding {
 }
 
 const NULL_BINDING: ResolveIpcBinding = { server: null, socketPath: null, close: () => {} };
+
+export function resolveServeIpcBudgets(
+  engine: Pick<BrainEngine, 'kind'> & { connectedDatabaseUrl?: string },
+  cfg?: { engine?: 'postgres' | 'pglite' | 'rust'; database_url?: string } | null,
+): { turnContextBudgetMs: number; contextPackBudgetMs: number } {
+  let remotePg = false;
+  switch (engine.kind) {
+    case 'postgres':
+      // When the serve bound its socket via host cfg, match hook.ts's budget decision on that same cfg
+      // so a mounted remote engine never outlasts a local-host hook's client timeout.
+      remotePg = cfg?.engine ? isRemotePostgresConfig(cfg) : isRemotePostgresUrl(engine.connectedDatabaseUrl ?? cfg?.database_url);
+      break;
+    case 'pglite':
+    case 'rust': break;
+    default: { const unreachable: never = engine.kind; void unreachable; }
+  }
+  return {
+    turnContextBudgetMs: remotePg ? REMOTE_TURN_CONTEXT_SERVER_BUDGET_MS : TURN_CONTEXT_SERVER_BUDGET_MS,
+    contextPackBudgetMs: remotePg ? REMOTE_CONTEXT_PACK_SERVER_BUDGET_MS : CONTEXT_PACK_SERVER_BUDGET_MS,
+  };
+}
 
 /** #6647: a serve that could not bind a resolve socket retries it this often (plus jitter). */
 export const RESOLVE_IPC_REBIND_INTERVAL_MS = 30_000;
@@ -83,7 +109,6 @@ export async function turnContextWithBrief(engine: BrainEngine, sourceId: string
     window: req.window ?? [],
     priorContextText: req.priorContextText,
     sessionId: req.sessionId,
-    sessionOnly: await readHotMemorySessionOnly(engine),
     maxBytes: briefOn ? Math.max(1024, (req.maxBytes ?? TURN_CONTEXT_DEFAULT_MAX_BYTES) - BRIEF_MAX_BYTES - 2) : req.maxBytes,
     // Per-request config read: `gbrain serve` is long-running, and the
     // lexical-arms switch reverts a false-fire regression on the NEXT turn
@@ -247,6 +272,8 @@ export async function bindResolveIpcForServe(
       }
     }
 
+    const { turnContextBudgetMs, contextPackBudgetMs } = resolveServeIpcBudgets(engine, cfg);
+
     const handlers: IpcHandlers = {
       // [CX2-10] Bound-source posture for BOTH kinds: the IPC layer
       // rejects any resolve/turn_context request naming a source other
@@ -286,10 +313,16 @@ export async function bindResolveIpcForServe(
       // context-pack-handler.ts (directly testable against a real engine);
       // the runtime owns entity merge, banking, the since-cursor, and the
       // complete-pack-only monotonic cursor advance.
-      context_pack: makeContextPackIpcHandler(engine, defaultSource, opts.firstSessionLane ? { firstSessionLane: opts.firstSessionLane } : {}),
+      context_pack: makeContextPackIpcHandler(engine, defaultSource, {
+        ...(opts.firstSessionLane ? { firstSessionLane: opts.firstSessionLane } : {}),
+        deadlineMs: contextPackBudgetMs,
+      }),
       ...syncHandlers,
       ...sweepHandlers,
+      // GST-4183 3c-B: the harness policy hook's authoritative answer; a lean (read-only) serve cannot hold budgets.
+      ...(opts.lean ? {} : { policy_hook: async (req: Parameters<NonNullable<IpcHandlers['policy_hook']>>[0]) => (await import('../core/policy/hook-serve.ts')).policyHookOnServe(engine, cfg, req) }),
     };
+    const publisher = opts.lean ? null : (await import('../core/policy/served.ts')).startServedPublisher(engine, { config: cfg });
     const serverOpts: IpcServerOpts = {
       // The IPC resolve path IS the ambient reflex channel. Logging happens
       // at DELIVERY (post-write), not inside the resolver — a block the
@@ -322,6 +355,8 @@ export async function bindResolveIpcForServe(
       onContextPackDelivered: (result, req) => briefDelivered(engine, defaultSource, result, req.sessionId),
       boundSourceId: defaultSource,
       secret: ipcSecret,
+      turnContextBudgetMs,
+      contextPackBudgetMs,
     };
     // #6647: every socket this serve could not bind (its source socket, the
     // legacy socket) is retried on its own unref'd timer through the same
@@ -367,6 +402,7 @@ export async function bindResolveIpcForServe(
         // server.close() unlinks the pathname THIS listener bound; never
         // blind-unlink the path — it may belong to a newer live serve (#4896).
         for (const slot of slots) { try { slot.server?.close(); } catch { /* noop */ } }
+        publisher?.stop();
         persistence?.close();
       },
     };

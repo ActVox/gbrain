@@ -74,6 +74,7 @@ function ruleFor(res: AgentWritebackResolution, mode: WritebackMode, ctx: Operat
     transientTtl: res.operator.transient_ttl,
     visibility: res.operator.visibility,
     extractFactsAvailable: callerCan(ctx, EXTRACT_FACTS_OP),
+    recallAvailable: callerCan(ctx, { name: 'recall', scope: 'read', mutating: false }),
     origin,
     ...(ctx.remote !== false && callerMember() && !ownerSpeaksForItself(ctx) ? { member: true } : {}),
   });
@@ -205,9 +206,9 @@ const memory_conversation_mode: Operation = {
   mutating: true,
   idempotent: true,
   outputRedaction: 'no_stored_text',
-  description: 'Use when the user says "save everything from here" (all) or "stop saving" (off): returns this conversation\'s memory rule. Stores nothing.',
+  description: 'Returns this conversation\'s memory rule when user says "save everything" (all) or "stop saving" (off). Stores nothing.',
   params: {
-    mode: { type: 'string', required: true, enum: [...CONVERSATION_MODES], description: 'all | salient | off (explicit saves only) | brain (this brain\'s mode).' },
+    mode: { type: 'string', required: true, enum: [...CONVERSATION_MODES], description: 'all | salient | off (explicit only) | brain (brain default).' },
   },
   scope: 'write',
   area: 'memory-settings',

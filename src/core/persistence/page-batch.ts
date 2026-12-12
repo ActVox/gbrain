@@ -27,9 +27,11 @@ import { digest } from './digest.ts';
 import { queueLinksReconcile } from './effect-journal.ts';
 import { pageBatchChildRequestId, pageBatchChildRequestIds } from './page-batch-id.ts';
 import { isUnsourcedLocalPut } from './unsourced-put-fork.ts';
+import { precheckUncommittedLocalEdit } from './uncommitted-precheck.ts';
 
 export { pageBatchChildRequestId };
 import { isTerminal, type WriteRequest } from './model.ts';
+import { extractIncrementalF6ForBatch } from '../facts/f6-incremental.ts';
 import { estimatedRetryAfterMs, waitForWrite, waitForWrites, writeResponse } from './service.ts';
 import { emitFenceNotice, initializeLocalPersistence, pageMutationSource, pendingAwareResponse, preparePageAdmission, requestPrincipalForContext, withBatchAdmission,
   withLiveSearchable } from './page-mutations.ts';
@@ -222,6 +224,29 @@ export async function admitBatch(ctx: OperationContext, batchId: string, admissi
   }), BATCH_ADMISSION_BUDGET_MS, error => ctx.engine.reconnect({ error })));
 }
 
+async function runBatchMemberPrecheck(
+  ctx: OperationContext,
+  prep: Awaited<ReturnType<typeof preparePageAdmission>>,
+  expectedRevisionSet: boolean,
+  remainingWaitMs: number | undefined,
+): Promise<void> {
+  if (prep.prior || !prep.precheck || !prep.admission.slug || !prep.admission.requestId) return;
+  await precheckUncommittedLocalEdit(ctx.engine, {
+    operation: prep.admission.operation,
+    sourceId: prep.admission.sourceId,
+    sourceIncarnation: prep.admission.sourceIncarnation,
+    slug: prep.admission.slug,
+    principal: prep.admission.principal,
+    requestId: prep.admission.requestId,
+    snapshot: prep.precheck.snapshot,
+    binding: prep.precheck.binding,
+    remote: ctx.remote !== false,
+    expectedRevisionSet,
+    grouped: true,
+    remainingWaitMs,
+  });
+}
+
 async function prepareAll(caller: OperationContext, batchId: string, sourceId: string, pages: BatchPage[], repeats: Repeats, unsourced: boolean) {
   // #6007 (workstream A): one writer verification and one shared-read snapshot per batch (page-mutations.ts withBatchAdmission).
   return withBatchAdmission(caller, (own, shared) => preparePages(own, shared, batchId, sourceId, pages, repeats, unsourced));
@@ -334,9 +359,17 @@ export async function submitPageBatch(ctx: OperationContext, params: Record<stri
     admissions.forEach((entry, position) => { results[entry.index]!.row = admitted[position]!; });
   }
   for (const [index, refusal] of repeats.refusals) results[index]!.refusal = refusal;
+  const newlyAdmittedIndexes = new Set(admissions.map(entry => entry.index));
   const journaled = results.filter(result => result.row);
   const settled = await waitForWrites(ctx.engine, journaled.map(result => result.row!), ctx.config, remaining());
   journaled.forEach((result, position) => { result.row = settled[position]!; });
+  const newlySettled = journaled.filter(result => newlyAdmittedIndexes.has(result.index) && result.row).map(result => result.row!);
+  const wireWaitMs = parseWireWriteWaitMs(params.wait_ms);
+  const rem = remaining();
+  await extractIncrementalF6ForBatch(ctx, sourceId, newlySettled, {
+    wireWaitMs,
+    deadlineAtMs: Number.isFinite(rem) ? Date.now() + rem : undefined,
+  });
   repeats.repeatOf.forEach((firstIndex, index) => {
     if (firstIndex === undefined) return;
     const original = results[firstIndex]!;
@@ -356,12 +389,16 @@ export async function submitPageMutations(ctx: OperationContext, inputs: Array<{
   const slugs = inputs.map(input => normalizeSlug(String(input.params.slug)));
   if (new Set(slugs).size !== slugs.length) throw new TypeError('A page mutation batch writes each page once.');
   const batchId = randomUUID();
+  const deadlineMs = Date.now() + (ctx.writeWaitMs ?? 5_000);
+  const remainingWaitMs = () => Math.max(0, deadlineMs - Date.now());
   const prepared = await withBatchAdmission(ctx, async (own, shared) => {
     const out: Array<Awaited<ReturnType<typeof preparePageAdmission>> | { error: unknown }> = [];
     for (const [index, input] of inputs.entries()) {
       try {
-        out.push(await preparePageAdmission(index === 0 ? own : shared, { ...input,
-          batch: { id: batchId, index, size: inputs.length, requestId: pageBatchChildRequestId(batchId, index) } }));
+        const prep = await preparePageAdmission(index === 0 ? own : shared, { ...input,
+          batch: { id: batchId, index, size: inputs.length, requestId: pageBatchChildRequestId(batchId, index) } });
+        await runBatchMemberPrecheck(ctx, prep, typeof input.params.expected_revision === 'string', remainingWaitMs());
+        out.push(prep);
       } catch (error) { out.push({ error }); }
     }
     return out;
@@ -370,13 +407,24 @@ export async function submitPageMutations(ctx: OperationContext, inputs: Array<{
   const admitted = admissions.length ? await admitBatch(ctx, batchId, admissions) : [];
   let next = 0;
   const rows = prepared.map(entry => 'error' in entry ? null : entry.prior ?? admitted[next++]!);
-  return Promise.all(prepared.map(async (entry, index) => {
+  const newlyAdmitted: WriteRequest[] = [];
+  const outcomes = await Promise.all(prepared.map(async (entry, index) => {
     if ('error' in entry) return { error: entry.error };
     try {
-      const row = await waitForWrite(ctx.engine, rows[index]!, ctx.config, ctx.writeWaitMs);
+      const row = await waitForWrite(ctx.engine, rows[index]!, ctx.config, remainingWaitMs());
       const response = await withLiveSearchable(ctx, throwIfHeld(pendingAwareResponse(ctx, row), false));
       emitFenceNotice(ctx, response, row.slug);
+      if (!entry.prior) newlyAdmitted.push(row);
       return { response };
     } catch (error) { return { error }; }
   }));
+  const bySource = new Map<string, WriteRequest[]>();
+  for (const row of newlyAdmitted) {
+    const list = bySource.get(row.source_id);
+    if (list) list.push(row); else bySource.set(row.source_id, [row]);
+  }
+  for (const [sourceId, sourceRows] of bySource) {
+    await extractIncrementalF6ForBatch(ctx, sourceId, sourceRows, { wireWaitMs: ctx.writeWaitMs });
+  }
+  return outcomes;
 }

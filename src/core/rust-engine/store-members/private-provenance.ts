@@ -31,9 +31,13 @@
 import { ownerOnlyPageSql } from '../../access/owner-only.ts';
 import {
   currentCallerAccess,
+  ownerReadPolicyFragment,
   privacyAliasSql,
+  callerAccessAllowedSql,
   privatePagesFilterForCaller,
+  remoteReadFloorSql,
   privateSnapshotFilterFragment,
+  readPolicyFragment,
   withCallerAccess,
   withoutCallerAccess,
   privateProvenanceFilterUnderPolicy,
@@ -43,7 +47,9 @@ import {
 import { MEMBER_PAGE_PREFIX } from '../../access/principals.ts';
 import type { HybridSearchOpts, PostFusionOpts } from '../../search/hybrid.ts';
 import type { PageReadScope } from '../../types.ts';
-import { refuseMember } from './common.ts';
+import type { RetirementPrivacy } from '../../engine-sql/entity-reads.ts';
+import type { StoreBrain } from '../store.ts';
+import { refuseMember, storeCall } from './common.ts';
 
 /** The policy flags the store reads (`PrivacyPolicy` in rust/crates/gbrain-store/src/facts/privacy.rs). */
 export interface StorePrivacyPolicy {
@@ -56,8 +62,18 @@ export interface StorePrivacyPolicy {
   /** The fact policy's member-page case: the caller's own member page, the one provenance page judged by `identity`. */
   memberPage?: string;
   ownerOnly: StoreOwnerOnly;
+  /** The owner read rule (`ownerReadPolicyFragment`): origins judged by `identity`; privacy.rs `owner_read`. */
+  ownerRead?: boolean;
   /** The remote floor (`remoteProvenanceFloorSql`): the provenance page only, with no entity or holding-page gate. */
   provenanceOnly?: boolean;
+  /** A caller record's short member-access form (`CallerAccess.restricted` false); privacy.rs `open`. */
+  open?: boolean;
+  /** The folder rules the caller record satisfies (`CallerAccess.satisfiedRuleIds`). */
+  satisfiedRuleIds?: string[];
+  /** The prefixes the caller record reads as nobody (`CallerAccess.folderCoverage`). */
+  folderCoverage?: Array<{ source_id: string; prefix: string }>;
+  /** The policy is a caller record's rendering: its own coverage replaces the store's live pending prefixes. */
+  callerRecord?: boolean;
 }
 
 /**
@@ -65,9 +81,10 @@ export interface StorePrivacyPolicy {
  * form (a page of an owner-only source, or a concept or question synthesized from one, is hidden), which a brain at or
  * above that schema version renders, and its v328 form with the login's read mode (always the exact lineage in the store,
  * which has no logins that row security narrows); `closed` is the form below v320 or outside an engine scope (any
- * owner-only source in the brain, or the held flag, hides every page). The part always applies to the no-caller baseline, whatever the other settings say.
+ * owner-only source in the brain, or the held flag, hides every page). The part always applies to the no-caller baseline, whatever the other settings say;
+ * `off` is the owner read rule's (`storeMemberReadPolicy` for the owner), which has no owner-only test.
  */
-export type StoreOwnerOnly = 'lineage' | 'closed';
+export type StoreOwnerOnly = 'lineage' | 'closed' | 'off';
 
 /** Which owner-only form `baseline` renders for the page alias `alias`; a text that holds neither refuses (the store has no third form). */
 function ownerOnlyOf(member: string, baseline: string, alias: string): StoreOwnerOnly {
@@ -161,6 +178,35 @@ export function storeFloorPolicy(member: string): StorePrivacyPolicy {
   refuseMember(member, 'the remote provenance floor for a caller whose labelled-only grant or owner read changes it');
 }
 
+/**
+ * The store page policy of a member page's member: the policy `readMemberPageWithdrawal` judges a backing row's provenance
+ * and entity pages by (GST-2346). A member is judged by `readPolicyFragment('p', identity, true, [])`; the enabled brain
+ * owner by the owner read rule, `ownerReadPolicyFragment('p', identity, [])` (privacy.rs `owner_read`: the identity's
+ * readers and the lineage origin test, then the privacy part, with no owner-only test). Served when the rendered text is
+ * the no-caller rendering of the same fragment (a reader's identity named in the text as written: the fragments drop an
+ * invalid id, which the store would not). A reader who meets a folder rule, and any other caller the rendering widens,
+ * refuse.
+ */
+export function storeMemberReadPolicy(member: string, q: { owner: boolean; identity: readonly string[]; satisfied: readonly string[] }): StorePrivacyPolicy {
+  if (q.satisfied.length > 0) refuseMember(member, 'a member page whose reader meets a folder rule');
+  const fragment = q.owner ? () => ownerReadPolicyFragment('p', q.identity, []) : () => readPolicyFragment('p', q.identity, true, []);
+  const text = normalizeConceptInputs(fragment());
+  const reference = normalizeConceptInputs(withoutCallerAccess(fragment));
+  const named = q.identity.every(id => text.includes(`'${id}'`));
+  if (text !== reference || !named) refuseMember(member, 'a member page read whose policy is not the one the store models');
+  if (!q.owner) return { ...pagePolicyFlags(member, reference), identity: [...q.identity] };
+  if (reference.includes(ownerOnlyPageSql('p', 'closed')) || reference.includes(ownerOnlyPageSql('p', 'fn')) || reference.includes(ownerOnlyPageSql('p', 'mode'))) {
+    refuseMember(member, 'an owner read rule that carries an owner-only test');
+  }
+  return {
+    honorAliases: reference.includes(privacyAliasSql('p')),
+    entityPrivacy: reference.includes(privateSnapshotFilterFragment('p')),
+    ownerOnly: 'off',
+    ownerRead: true,
+    identity: [...q.identity],
+  };
+}
+
 /** The process-setting flags of a rendered fact policy. */
 function factPolicyFlags(member: string, sql: string): StorePrivacyPolicy {
   return {
@@ -171,16 +217,50 @@ function factPolicyFlags(member: string, sql: string): StorePrivacyPolicy {
 }
 
 /**
+ * How a page family opts in to callers. `callerReaders` serves a reader identity and a private-readable grant;
+ * `callerRecord` also serves a remote caller's record, and only on an unrestricted brain: the shadow seed does not copy
+ * folder rules or the pages' folder-rule stamps, so on a restricted brain the store would show a member a page the
+ * primary hides (any caller policy refuses there, `folder_rules_unseeded`). `pageRows` marks a read whose rows are pages:
+ * the shadow judges a returned `visibility: private` page as a leak, so a caller with a private-readable grant refuses
+ * (`private_grant`) instead of pausing the shadow on a page the grant lets it read.
+ */
+export interface PagePolicyOpts {
+  callerReaders?: boolean;
+  callerRecord?: boolean;
+  pageRows?: boolean;
+}
+
+/** The opt-in of the shadow-compared page reads (getPage, listPages): readers, records, and page rows. */
+export const PAGE_ROWS_CALLER: PagePolicyOpts = { callerReaders: true, callerRecord: true, pageRows: true };
+/** The opt-in of the shadow-compared reads that return no page rows (links, timeline, keyword counts). */
+export const CALLER_RECORD: PagePolicyOpts = { callerReaders: true, callerRecord: true };
+
+/**
  * The store policy for a page read (`pageReadFilter`'s `excludePrivate`), or undefined when the read does not ask for
  * it. The read's page alias is `p`; a caller whose `privatePagesFilterForCaller('p')` is not the no-caller one refuses.
  */
 export function storePagePolicy(
   member: string,
   excludePrivate: unknown,
-  opts: { callerReaders?: boolean } = {},
+  opts: PagePolicyOpts = {},
 ): StorePrivacyPolicy | undefined {
   if (!excludePrivate) return undefined;
   return storePageTextPolicy(member, () => privatePagesFilterForCaller('p'), opts);
+}
+
+/** The store page policy a retirement hop applies: caller, remote-floor, member-access, or no policy. */
+export function retirementHopPolicy(privacy: RetirementPrivacy, member = 'readRetirementHop'): StorePrivacyPolicy | undefined {
+  if (privacy === 'none') return undefined;
+  if (privacy === 'caller') return storePageTextPolicy(member, () => privatePagesFilterForCaller('p'), { callerReaders: true });
+  if (privacy === 'floor') return storePageTextPolicy(member, () => remoteReadFloorSql('p'), { callerReaders: true });
+  const text = callerAccessAllowedSql('p');
+  const baseline = withoutCallerAccess(() => callerAccessAllowedSql('p'));
+  if (text === baseline) return { honorAliases: false, entityPrivacy: false, ownerOnly: ownerOnlyOf(member, baseline, 'p') };
+  const access = currentCallerAccess();
+  const readers = { identity: [...access.identity], privateReadableSources: [...access.privateReadableSources] };
+  const canonical = withoutCallerAccess(() => withCallerAccess({ ...readers, hidePrivate: true }, () => callerAccessAllowedSql('p')));
+  if (text === canonical) return { honorAliases: false, entityPrivacy: false, ownerOnly: ownerOnlyOf(member, canonical, 'p'), ...readers };
+  refuseMember(member, 'a caller whose member pages, grants or lineage widen the member-access policy');
 }
 
 /**
@@ -192,19 +272,96 @@ export function storePagePolicy(
 export function storePageTextPolicy(
   member: string,
   rendered: () => string,
-  opts: { callerReaders?: boolean } = {},
+  opts: PagePolicyOpts = {},
 ): StorePrivacyPolicy {
   const text = normalizeConceptInputs(rendered());
   const baseline = withoutCallerAccess(() => privatePagesFilterForCaller('p'));
   if (text === normalizeConceptInputs(baseline)) return pagePolicyFlags(member, baseline);
   if (opts.callerReaders) {
     const access = currentCallerAccess();
+    if (opts.callerRecord && access.restricted !== false) {
+      // Checked before the reader-only form too: that form would drop a record's coverage snapshot, and on a restricted
+      // brain the store holds no folder rules to judge any caller by.
+      refuseMember(member, 'excludePrivate for a caller on a restricted brain: the store holds no folder rules', 'folder_rules_unseeded');
+    }
+    if (opts.pageRows && access.privateReadableSources.length > 0) {
+      refuseMember(member, 'excludePrivate for a caller with a private-readable grant: the shadow reads its private pages as a leak', 'private_grant');
+    }
     const readers = { identity: [...access.identity], privateReadableSources: [...access.privateReadableSources] };
     const canonical = withoutCallerAccess(() =>
       withCallerAccess({ ...readers, hidePrivate: true }, () => privatePagesFilterForCaller('p')));
     if (text === normalizeConceptInputs(canonical)) return { ...pagePolicyFlags(member, canonical), ...readers };
+    if (opts.callerRecord && callerStoreRecord(access)) {
+      // A remote caller's record (remoteCallerAccess) on an unrestricted brain (checked above): its reader identity, grant,
+      // folder rules and pending prefixes, in the short member-access form. The reference keeps the record's remote policy,
+      // whose schema version picks the owner-only and concept-input forms (readSchemaVersion), so a shadow child with no
+      // engine scope renders the same forms as the request did.
+      const folders = {
+        satisfiedRuleIds: [...access.satisfiedRuleIds],
+        folderCoverage: access.folderCoverage.map(c => ({ source_id: c.source_id, prefix: c.prefix })),
+      };
+      const record = withoutCallerAccess(() => withCallerAccess(
+        { ...readers, ...folders, hidePrivate: true, restricted: false, ...(access.remotePolicy ? { remotePolicy: access.remotePolicy } : {}) },
+        () => privatePagesFilterForCaller('p')));
+      if (text === normalizeConceptInputs(record)) {
+        return {
+          ...pagePolicyFlags(member, record), ...readers, callerRecord: true,
+          ...(folders.satisfiedRuleIds.length ? { satisfiedRuleIds: folders.satisfiedRuleIds } : {}),
+          ...(folders.folderCoverage.length ? { folderCoverage: folders.folderCoverage } : {}),
+          open: true,
+        };
+      }
+    }
   }
   refuseMember(member, 'excludePrivate for a caller whose member pages, grants or lineage widen the policy');
+}
+
+/**
+ * Refuses a read under the lineage form of the owner-only rule when the store cannot judge it the way the SQL does.
+ * A global `('*', 'unguarded')` or `('*', 'row_security')` mark (copied by the shadow seed) makes the SQL read every
+ * derived row and synthesized concept or question as owner-only, which the store does not do (`owner_only_closed`).
+ * `rowLineage` reads also need each row's own recorded inputs (timeline rows), which the store keeps for no row, so
+ * they serve only a brain that never held owner-only data (`owner_only_lineage`). The closed form hides every page
+ * while the guard is on, the store included, so it needs neither. The state is one read before the member's own read:
+ * a mark or owner-only source added between the two can only make the primary hide more, a diff, never a false match.
+ */
+export async function refuseUnmodelledLineage(
+  brain: StoreBrain,
+  member: string,
+  policy: StorePrivacyPolicy | undefined,
+  opts: { slug?: string; rowLineage?: boolean } = {},
+): Promise<void> {
+  if (policy?.ownerOnly !== 'lineage') return;
+  const state: { closed?: boolean; rowSecurity?: boolean; held?: boolean; mirrorGap?: string | null } =
+    await storeCall({ member, slug: opts.slug }, () => brain.ownerOnlyMarkState());
+  // A copy an older seed wrote reports closed and held because it cannot know, not because of a mark: the store's own
+  // read would refuse it with `shadow_reseed_required`, so this refusal names that code and the way out too.
+  if (typeof state.mirrorGap === 'string') throw reseedRequired(member, state.mirrorGap);
+  if (state.closed !== false || state.rowSecurity !== false) {
+    refuseMember(member, 'excludePrivate while a global owner-only mark closes lineage: the store does not read lineage closed', 'owner_only_closed');
+  }
+  if (opts.rowLineage && state.held !== false) {
+    refuseMember(member, 'excludePrivate on a brain that holds owner-only data: the store keeps no timeline-row lineage', 'owner_only_lineage');
+  }
+}
+
+/** The refusal the store gives a function-form read of a copy whose seed did not copy the owner-only marks (owner_only.rs `reseed_required`). */
+function reseedRequired(member: string, found: string): Error {
+  return Object.assign(new Error(
+    `shadow_reseed_required: this shadow copy cannot answer a non-owner ${member} read. Its owner-only mirror marker is ${found}, `
+    + 'not the one this build writes: the seed that wrote it did not copy the owner-only marks, so the copy cannot tell which rows the '
+    + 'primary hides. Nothing was read or changed. See rust/docs/store/seed.md#shadow_reseed_required. Ask the brain owner to '
+    + 'confirm an authoritative primary and approve replacing this shadow copy, then follow the documented shadow reseed steps; '
+    + 'do not delete an authoritative Rust brain.'), { code: 'shadow_reseed_required' });
+}
+
+/**
+ * Whether `access` is a plain non-owner caller record the store models (privacy.rs `caller_record`): no owner read, no
+ * audience, no actor, no lineage or labelled-only grant, privacy not relaxed. Any other record refuses.
+ */
+function callerStoreRecord(access: ReturnType<typeof currentCallerAccess>): boolean {
+  return !access.owner && !access.lineage && !access.labelledOnly && !access.ownerReadsRestricted && access.hidePrivate
+    && access.audience === null && access.audienceIdentities.length === 0 && access.audienceKindMembers.length === 0 && access.actor === null;
 }
 
 /** The process-setting and owner-only flags of a rendered page policy over `p`. */
@@ -231,7 +388,7 @@ export const HYBRID_BAG_KEYS = [
   'onQueryEmbedding', '_telemetryCacheStatus', '_searchModeInput', 'limit', 'offset', 'onVectorPoolMeta', 'vectorLegacyGuard',
   'hnswIterativeScan', 'cjkKeyword', 'onKeywordIncomplete', 'adaptiveReturn', 'autocut', 'type', 'types', 'where',
   'exclude_slugs', 'exclude_slug_prefixes', 'source_boosts', 'include_slug_prefixes', 'detail', 'language', 'symbolKind',
-  'nearSymbol', 'walkDepth', 'orFallback', 'orFill', 'keywordTimeoutCache', 'rankQuery', 'keywordPhrase', 'embeddingColumn',
+  'nearSymbol', 'walkDepth', 'orFallback', 'orFill', 'recallProbes', 'keywordTimeoutCache', 'rankQuery', 'keywordPhrase', 'embeddingColumn',
   'afterDate', 'afterDateInclusive', 'beforeDate', 'beforeDateInclusive', 'recencyBoost', 'salience', 'recency', 'since',
   'until', 'tokenBudget', 'useCache', 'intentWeighting', 'reranker', 'floorRatio', 'crossModal', 'graph_signals',
   'relationalRetrieval', 'relationalRetrievalDepth', 'relationalRerankPin', 'relationalPlanner', 'relationalOrientOneHop',
