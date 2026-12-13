@@ -172,7 +172,8 @@ const delete_skill: Operation = {
   name: 'delete_skill', description: 'CAS-delete a canonical shared skill and revoke future managed activation. Previously downloaded bytes are not recalled.',
   idempotent: true,
   outputRedaction: 'no_stored_text',
-  scope: 'write', requiredScopes: ['skill_editor'], mutating: true, params: sharedSkillMutationParams,
+  scope: 'write', requiredScopes: ['skill_editor'], mutating: true,
+  params: { ...sharedSkillMutationParams, request_id: { ...sharedSkillMutationParams.request_id, description: 'Idempotency UUID; reuse only to retry.' }, expected_revision: { ...sharedSkillMutationParams.expected_revision, description: 'Current revision UUID.' } },
   cliHints: { name: 'delete-skill', positional: [] },
   handler: async (ctx, p) => (await import('../shared-skills/catalog.ts')).submitSharedSkillMutation(ctx, 'delete_skill', p),
 };
@@ -298,6 +299,8 @@ const advisor: Operation = {
     // Over MCP there is no agent workspace on the server side: remote=true makes
     // runAdvisor drop workspace-dependent collectors (A1). The op never writes
     // history or nag state — it is strictly read-only.
+    const scope = sourceScopeOpts(ctx);
+    const allowedSources = scope.sourceIds ?? (scope.sourceId ? [scope.sourceId] : undefined);
     const report = await runAdvisor({
       engine: ctx.engine,
       config: ctx.config,
@@ -306,6 +309,7 @@ const advisor: Operation = {
       skillsDir: null,
       now: new Date(),
       remote: ctx.remote !== false,
+      ...(allowedSources ? { allowedSources } : {}),
     });
     return report;
   },

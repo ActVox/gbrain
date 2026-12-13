@@ -225,9 +225,9 @@ the Apple Contacts source uses:
 - Only identity links are written. No page is edited, so what every caller
   can read stays the same.
 
-`--apply` also sets `google_contacts.identity_links` on, so each sync links
-the contacts it changed and settles the waiting ones. `--unlink` removes
-every link the source made and sets it off.
+`google_contacts.identity_links` defaults to `on`, so each sync links changed
+contacts and settles waiting ones. `--apply` backfills existing contacts; `--unlink`
+or `gbrain config set google_contacts.identity_links off` turns it off.
 
 #### Decide the contacts that wait
 
@@ -473,7 +473,7 @@ account reports `refresh_probe: unprobed`. Less-common flags
 hosted fast path (a verified OAuth client brokering consent, tokens still
 stored locally) is feature-gated off until the relay server exists; its full
 design lives at
-[`docs/designs/HOSTED_OAUTH_RELAY.md`](../designs/HOSTED_OAUTH_RELAY.md).
+[`internal/docs/designs/HOSTED_OAUTH_RELAY.md`](../../internal/docs/designs/HOSTED_OAUTH_RELAY.md).
 
 Sync freshness is honest by construction: the GMAIL sweep's success gates the
 source's synced stamp (it protects loop freshness — the thing `gbrain
@@ -666,7 +666,17 @@ again. The first sync fills `--history-days`, newest mail first, and
 resumes where it stopped if it runs out of time. `--gbrainio-command` sets a
 full path when `gbrainio` is not on `PATH`.
 
-Threads are sorted into tiers before anything is written:
+Ingest tiers are on by default only for a gbrain.io source. Any Gmail source
+can choose when it is added: `--ingest-tiers` turns them on (for example on a
+source that reads through your own Google connection) and `--no-ingest-tiers`
+turns them off. With neither flag the default above applies. Pick at add time,
+because turning tiers on is part of the source's identity.
+
+```bash
+gbrain sources add mail --kind google --account you@example.com --ingest-tiers
+```
+
+With tiers on, threads are sorted before anything is written:
 
 | Tier | Which threads | What gbrain does |
 |---|---|---|
@@ -886,7 +896,7 @@ chmod -R go-rwx "$DIR"/emails "$DIR"/calendar "$DIR"/people
 
 ```bash
 find /path/to/google/dir \( -perm -040 -o -perm -004 \) -print | head   # prints nothing
-gbrain doctor   # [OK] google_file_modes
+gbrain doctor --only google_file_modes   # [OK] google_file_modes
 ```
 
 ### Related messages

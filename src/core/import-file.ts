@@ -12,6 +12,9 @@ import { decideImportIdentity, collidingSlugOwner, fileOriginUri } from './impor
 import { readSourceFileSync } from './minions/source-filesystem.ts';
 import { readFileSync, statSync, lstatSync } from 'fs';
 import { basename, extname, resolve } from 'path';
+import { pathToFileURL } from 'node:url';
+import { getImportOriginUri, tagImportOriginUri } from './duplicate-import-check.ts';
+import { realpathOrResolve } from './path-confine.ts';
 import { createHash } from 'crypto';
 import type { BrainEngine, FileSpec } from './engine.ts';
 import { classifyImportHold, parseMarkdown, resolveParsedSubtype, type ParseOpts, type ParsedMarkdown } from './markdown.ts';
@@ -27,6 +30,7 @@ import { prepareFenceAwareMarkdownChunks } from './markdown-chunks.ts';
 import { prepareCodeChunks, installCodeChunkEdges, mapCodeEdges } from './code-chunks.ts';
 import { detectCodeLanguage, CHUNKER_VERSION, GRAMMAR_REVISIONS, type SupportedCodeLanguage } from './chunkers/code.ts';
 import { sanitizeRemoteBody } from './remote-body.ts';
+import { decodeGuardedIsobmffImage, parseMaxImagePixelsConfig, readOptionalEngineConfig } from './converters/index.ts';
 import { continueDeferredProjection, DEFERRED_CHUNK_REPLACEMENT, installPageEmbeddings, installPageProjection, preparePageProjection, projectionBelowSafeFence, queuePageProjection,
   readProjectionSnapshot, resealSafeChunks, sealPageTextProjection, stampEmbeddingInputs, type ProjectionSnapshot } from './page-state/projections.ts';
 import { sanitizeText } from './batch-rows.ts';
@@ -65,7 +69,9 @@ import { decorateEmbeddingDimError } from './embedding-dim-check.ts';
 import { embeddingSendBlocked } from './embedding-disabled.ts';
 import { resolveImportContextualMode } from './import-contextual-mode.ts';
 import { runGuardrails } from './guardrails.ts';
-import { pageBodySegmentedError } from './page-body/page-shape.ts';
+import { bodyUnread, pageBodySegmentedError } from './page-body/page-shape.ts';
+import { carryStoredDbOnlyLabels, preserveDbOnlyBodyFences, unbalancedStoredFenceRefusal } from './page-state/db-only-fences.ts';
+import { isImportDbOnlySlug } from './persistence/source-storage.ts';
 import { mergeHiddenFactRows } from './import-hidden-rows.ts';
 import { abortSegmentedStaging, bodyStorageOf, demoteSegmentedPage, materializedPage, materializedSnapshot, sealSegmentedPage, stageSegmentedImport,
   stringWriteStorage, type SegmentedImport } from './persistence/segmented-apply.ts';
@@ -326,6 +332,8 @@ export async function importFromContent(
     beforeCommit?: (tx: BrainEngine, slug: string) => Promise<void>;
     /** GST-2112: the revision (null: no page) a caller's check read; a different base refuses `revision_conflict`, and the write transaction re-proves the base. */
     expectedBaseRevision?: string | null;
+    /** #11182: `storage.db_only` file imports preserve omitted managed fences (`## Takes`/`## Facts`/`## Links`) from the stored DB page. */
+    preserveDbOnlyFences?: boolean;
     onPostCommitEmbedding?: (complete: () => Promise<ImportEmbeddingResult>) => void;
   } & ImportFenceOptions = {},
 ): Promise<ImportResult> {
@@ -421,6 +429,7 @@ export async function importFromContent(
     const existing = opts.prepare ? existingSnapshot?.page ?? null : await materializedPage(engine, await engine.getPage(slug, { sourceId: sourceId ?? 'default', includeDeleted: true }));
     if (opts.expectedBaseRevision !== undefined) assertPageRevision(existing ? { revision: existing.knowledge_revision! } : null, { expectedRevision: opts.expectedBaseRevision });
     if (existing) stabilizeSafetyAssessments(parsed.frontmatter, existing.frontmatter);
+    if (opts.preserveDbOnlyFences === true && existing && !existing.deleted_at) carryStoredDbOnlyLabels(parsed.frontmatter, existing.frontmatter);
 
     const collisionOwner = collidingSlugOwner(existing, slug, opts.sourceRoot, opts.sourcePath);
     if (collisionOwner) {
@@ -450,7 +459,12 @@ export async function importFromContent(
     // #6188 (E7): Tier 1 in place before the hidden-row merge and withdrawal preservation; the hash covers the normalized body.
     const fences = await applyImportFences({ engine, sourceId: sourceId ?? 'default', slug, mode: opts.fences ?? 'lenient', screened: opts.fenceScreen, screen, parsed, activePack: opts.activePack, remote: opts.remote === true, existing });
     if (fences.refused) return fences.refused;
-    const kept = opts.remote === true && existing ? await mergeHiddenFactRows(engine, slug, parsed, existing, opts.restoreHeldRows) : null;
+    const carried = opts.preserveDbOnlyFences === true && existing && !existing.deleted_at && !bodyUnread(existing)
+      ? preserveDbOnlyBodyFences({ body: parsed.compiled_truth, tail: parsed.timeline }, { body: existing.compiled_truth, tail: existing.timeline ?? '' }) : null;
+    if (carried?.unbalancedKinds.length) return unbalancedStoredFenceRefusal(slug, carried.unbalancedKinds);
+    if (carried) { parsed.compiled_truth = carried.body; parsed.timeline = carried.tail; }
+    const kept = opts.remote === true && existing && !(carried?.preservedKinds.includes('facts') && !carried.unbalancedKinds.includes('facts'))
+      ? await mergeHiddenFactRows(engine, slug, parsed, existing, opts.restoreHeldRows) : null;
     const fenceFields = { ...fences.fields, ...(kept?.count ? { privateRowsKept: kept } : {}) };
     const { assertPreparedFactWithdrawals, preserveWithdrawnFenceRows } = await import('./facts/withdrawal.ts');
     parsed.compiled_truth = (await preserveWithdrawnFenceRows(engine, sourceId ?? 'default', parsed.compiled_truth, slug)).trim();
@@ -662,38 +676,26 @@ export async function importFromContent(
     const reuseStoredVectors = (exec: BrainEngine, into: ChunkInput[], keepUnembedded = false) => reuseStoredChunkVectors(exec, into, { ...reuseCtx, prepared: !!opts.prepare, keepUnembedded });
     const reused = reusable && !noEmbed && !opts.prepare ? await reuseStoredVectors(engine, chunks) : new Map<number, number | null>();
 
-    let embeddingPartial: EmbeddingZeroNormError | undefined;
+    let embeddingPartialNotice: string | undefined;
     const embedChunks = async () => {
       const pending = chunks.map((_, i) => i).filter(i => !reused.has(i));
       if (noEmbed || pending.length === 0) return;
-      const prefix =
-        modeRequiresWrapper(effectiveCRMode) && !modeRequiresSynopsis(effectiveCRMode)
-          ? buildContextualPrefix(parsed.title, null)
-          : null;
+      const prefix = modeRequiresWrapper(effectiveCRMode) && !modeRequiresSynopsis(effectiveCRMode) ? buildContextualPrefix(parsed.title, null) : null;
       const wrappedTexts = pending.map(i => prefix ? wrapChunkForEmbedding(chunks[i].chunk_text, prefix, chunks[i].chunk_source) : chunks[i].chunk_text);
-      // #4616: store the usable vectors; refused chunks stay NULL for embed --stale.
-      const { vectors: embeddings, refused } = await embedBatchKeepingUsable(wrappedTexts);
-      embeddingPartial = refused;
+      const { vectors: embeddings, refused, partial } = await embedBatchKeepingUsable(wrappedTexts);
+      if (refused) embeddingPartialNotice = `${refused.message} ${refused.suggestionFor(slug, sourceId)}`;
+      else if (partial) embeddingPartialNotice = `${partial.error.message}; kept ${partial.completed}/${chunks.length} paid chunk embedding(s), remaining queued for \`gbrain embed --stale\`.`;
       pending.forEach((i, j) => {
         if (!embeddings[j]) return;
         chunks[i].embedding = embeddings[j]!;
-        // token_count tracks the wrapped string length so cost reporting
-        // reflects what we actually sent to the embedder.
         chunks[i].token_count = Math.ceil(wrappedTexts[j].length / 4);
       });
     };
-    // An embedding outage never blocks the text write: the page and its chunks
-    // commit with NULL vectors and no embedding signature, and the stale sweep
-    // (`gbrain embed --stale`, sync's embed pass, the cycle) embeds them once
-    // the provider recovers.
     let embeddingDeferred = largePage && !noEmbed && (chunks.length > 0 || (segmented !== null && !pageQuarantined));
     if (!opts.onPostCommitEmbedding && !largePage) {
       try {
         await embedChunks();
-        if (embeddingPartial) {
-          embeddingDeferred = true;
-          process.stderr.write(`[import] ${slug}: ${embeddingPartial.message} ${embeddingPartial.suggestionFor(slug, sourceId)}\n`);
-        }
+        if (embeddingPartialNotice) { embeddingDeferred = true; process.stderr.write(`[import] ${slug}: ${embeddingPartialNotice}\n`); }
       } catch (err) {
         embeddingDeferred = true;
         chunks.forEach((c, i) => { if (!reused.has(i)) { c.embedding = undefined; c.token_count = undefined; } });
@@ -901,7 +903,8 @@ export async function importFromContent(
           if (!persistedProjection) return { status: 'superseded' };
           const signature = currentEmbeddingSignature();
           await embedChunks();
-          const installed = await installPageEmbeddings(engine, persistedProjection, chunks, embeddingPartial ? undefined : signature ?? undefined);
+          const installed = await installPageEmbeddings(engine, persistedProjection, chunks, embeddingPartialNotice ? undefined : signature ?? undefined);
+          if (embeddingPartialNotice) return { status: 'failed', error: embeddingPartialNotice };
           return { status: installed.complete ? 'embedded' : 'superseded' };
         } catch {
           return { status: 'failed', error: 'Page content was saved, but embedding failed. Check the embedding provider and database on the brain host, then run gbrain embed --stale --source <source-id>.' };
@@ -1060,10 +1063,10 @@ export async function importFromFile(
 
   // Route code files through the code import path
   if (isCodeFilePath(relativePath)) {
-    return importCodeFile(engine, relativePath, content, {
+    return importCodeFile(engine, relativePath, content, tagImportOriginUri({
       noEmbed: opts.noEmbed,
       sourceId: opts.sourceId, history: opts.history,
-    });
+    }, pathToFileURL(realpathOrResolve(filePath)).href));
   }
 
   const preInferenceParsed = parseMarkdown(content, relativePath, { validate: true });
@@ -1178,12 +1181,14 @@ export async function importFromFile(
   // precedence in computeEffectiveDate. e.g. `daily/2024-03-15.md` →
   // filename `2024-03-15`.
   const fileBasename = basename(relativePath, '.md');
+  // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- walks up from the caller's own file path by the depth of its own relative path to recover the import root; import-identity confines every probe under that root
+  const sourceRoot = resolve(filePath, ...relativePath.split(/[\\/]/).map(() => '..'));
+  const preserveDbOnlyFences = await isImportDbOnlySlug(engine, opts.sourceId ?? 'default', resolvedSlug, sourceRoot);
   const imported = await importFromContent(engine, resolvedSlug, content, {
-    ...opts, preserveGateMarkers: true, writeGate: await ownerSourceGateInput(engine, opts.sourceId ?? 'default', parsed.frontmatter),
+    ...opts, preserveGateMarkers: true, preserveDbOnlyFences, writeGate: await ownerSourceGateInput(engine, opts.sourceId ?? 'default', parsed.frontmatter),
     filename: fileBasename,
     sourcePath: relativePath,
-    // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- walks up from the caller's own file path by the depth of its own relative path to recover the import root; import-identity confines every probe under that root
-    sourceRoot: resolve(filePath, ...relativePath.split(/[\\/]/).map(() => '..')),
+    sourceRoot,
     fileTimes: { birthtime: stat.birthtime, mtime: stat.mtime, firstCommit: opts.firstCommitAt },
     // The disk file IS the source of truth: a file the user emptied is a
     // deliberate clear, so it passes putPage's empty-overwrite guard.
@@ -1222,6 +1227,7 @@ export async function importCodeFile(
     prepare?: (prepared: import('./persistence/prepared-import.ts').PreparedContentImport) => Promise<ImportResult> } = {},
 ): Promise<ImportResult> {
   if (needsEngineScope(engine)) return withEngineScope(engine, () => importCodeFile(engine, relativePath, content, opts));
+  const originUri = getImportOriginUri(opts);
   if (!opts.prepare) await assertUnmanagedCanonicalWriter(engine, 'direct file import', { sourceId: opts.sourceId ?? 'default' });
   if (!opts.noEmbed && await embeddingSendBlocked(engine)) opts = { ...opts, noEmbed: true };
   if (opts.prepare && !opts.noEmbed) throw new Error('Coordinated code import requires provider-free preparation.');
@@ -1372,6 +1378,7 @@ export async function importCodeFile(
       // putPage COALESCEs, so a NULL here would never overwrite a good value
       // but would also never backfill a row imported before this line existed.
       source_path: relativePath,
+      ...(originUri && (!existing?.source_uri || existing.source_uri.startsWith('file:')) ? { source_uri: originUri } : {}),
       // `content` is authoritative source text (disk file, or the row's own
       // body via reindex-code): an emptied file is a deliberate clear.
     }, { ...txOpts, allowEmptyOverwrite: true });
@@ -1608,45 +1615,12 @@ export function pLimit(concurrency: number) {
  * scripts/check-image-decoders-embedded.sh. PNG/JPG/JPEG/GIF/WEBP pass
  * through unchanged.
  */
-async function decodeIfNeeded(ext: string, buf: Buffer): Promise<{ buf: Buffer; mime: string }> {
-  if (ext === '.heic' || ext === '.heif') {
-    // heic-decode bundles libheif via base64 — works in bun --compile
-    // out of the box. Returns RGBA pixel buffer + dims.
-    const heicDecode = (await import('heic-decode')).default;
-    const decoded = await heicDecode({ buffer: buf });
-    const encodePng = (await import('@jsquash/png/encode.js')).default;
-    const pngBytes = await encodePng({
-      data: new Uint8ClampedArray(decoded.data),
-      width: decoded.width,
-      height: decoded.height,
-    });
-    return { buf: Buffer.from(pngBytes), mime: 'image/png' };
-  }
-  if (ext === '.avif') {
-    // @jsquash/avif loads its WASM relative to its own JS file, which fails
-    // inside a bun --compile VFS. Pre-init via the path imported with
-    // `with { type: 'file' }` (proven in scripts/check-image-decoders-embedded.sh).
-    const avifWasmModule = await import('@jsquash/avif/codec/dec/avif_dec.wasm', { with: { type: 'file' } });
-    const avifMod = await import('@jsquash/avif/decode.js');
-    const wasmBytes = readFileSync((avifWasmModule as { default: string }).default);
-    // WebAssembly.compile expects ArrayBuffer; Buffer.buffer is ArrayBufferLike
-    // (Bun typing). Slice gives a fresh ArrayBuffer view.
-    const wasmAB = wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength) as ArrayBuffer;
-    const wasmModule = await WebAssembly.compile(wasmAB);
-    await avifMod.init(wasmModule);
-    // @jsquash/avif's decode is typed against ArrayBuffer.
-    const inputAB = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer;
-    const decoded = await avifMod.default(inputAB);
-    if (!decoded) {
-      throw new Error('avif decode returned null');
-    }
-    const encodePng = (await import('@jsquash/png/encode.js')).default;
-    const pngBytes = await encodePng({
-      data: new Uint8ClampedArray(decoded.data),
-      width: decoded.width,
-      height: decoded.height,
-    });
-    return { buf: Buffer.from(pngBytes), mime: 'image/png' };
+async function decodeIfNeeded(ext: string, buf: Buffer, maxPixels?: number): Promise<{ buf: Buffer; mime: string }> {
+  if (ext === '.heic' || ext === '.heif' || ext === '.avif') {
+    // Container-aware ISOBMFF pixel-bomb guard (268.4M px default) runs BEFORE
+    // WASM decode inside an isolated killable Worker (GST-5463 / sb2-06).
+    const decoded = await decodeGuardedIsobmffImage(ext, buf, { ...(maxPixels !== undefined ? { maxPixels } : {}) });
+    return { buf: decoded.buf, mime: decoded.mime };
   }
   // Universal codecs: pass-through.
   const mimeMap: Record<string, string> = {
@@ -1856,6 +1830,7 @@ export async function importImageFile(
   opts: ImportImageOptions = {},
 ): Promise<ImportResult> {
   if (needsEngineScope(engine)) return withEngineScope(engine, () => importImageFile(engine, filePath, relativePath, opts));
+  const imageOriginUri = getImportOriginUri(opts) ?? (!opts.prepare ? pathToFileURL(realpathOrResolve(filePath)).href : undefined);
   if (!opts.prepare) await assertUnmanagedCanonicalWriter(engine, 'direct file import', { sourceId: opts.sourceId ?? 'default' });
   if (!opts.noEmbed && await embeddingSendBlocked(engine)) opts = { ...opts, noEmbed: true };
   // Defense-in-depth: reject symlinks before reading bytes.
@@ -1925,7 +1900,8 @@ export async function importImageFile(
   // Decode HEIC/AVIF; pass-through for universal codecs.
   let decoded: { buf: Buffer; mime: string };
   try {
-    decoded = await decodeIfNeeded(ext, buf);
+    const maxPixels = parseMaxImagePixelsConfig(await readOptionalEngineConfig(engine, 'ingestion.max_image_pixels'));
+    decoded = await decodeIfNeeded(ext, buf, maxPixels);
   } catch (err) {
     return {
       slug: imageSlug,
@@ -2010,6 +1986,7 @@ export async function importImageFile(
       frontmatter,
       content_hash: hash,
       source_path: relativePath,
+      ...((imageOriginUri) && (!existing?.source_uri || existing.source_uri.startsWith('file:')) ? { source_uri: imageOriginUri } : {}),
     },
     // The image bytes are the source of truth and the body is OCR-derived:
     // a changed image whose OCR yields nothing legitimately blanks the body.

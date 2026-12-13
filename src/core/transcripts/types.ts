@@ -31,6 +31,7 @@ export type TranscriptFormat =
   | 'openclaw'
   | 'hermes'
   | 'grok'
+  | 'gemini-cli'
   | 'chatgpt'
   | 'claude-export';
 
@@ -81,6 +82,8 @@ export interface FileDiagnostics {
   truncated: boolean;
   sessions: number;
   zeroSessionsReason?: string;
+  /** First per-session parse failure when a multi-session store yielded valid sessions around a bad row. */
+  partialError?: string;
   /**
    * File was understood and simply has no importable text turns (a grok
    * session that is only system + tool/reasoning traffic). Not host-format
@@ -137,6 +140,7 @@ const SLUG_DIRS: Record<TranscriptFormat, string> = {
   openclaw: 'conversations/sessions',
   hermes: 'conversations/sessions',
   grok: 'conversations/sessions',
+  'gemini-cli': 'conversations/sessions',
   chatgpt: 'conversations/chatgpt',
   'claude-export': 'conversations/claude',
 };
@@ -147,6 +151,7 @@ const HARNESS_FORMATS: ReadonlySet<TranscriptFormat> = new Set([
   'openclaw',
   'hermes',
   'grok',
+  'gemini-cli',
 ]);
 
 export const TRANSCRIPT_PROVIDER_RE = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,39}$/;

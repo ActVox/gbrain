@@ -22,6 +22,7 @@
  */
 
 import type { BrainEngine } from '../engine.ts';
+import type { RetirementPrivacy } from '../engine-sql/entity-reads.ts';
 import { normalizeAlias } from '../search/alias-normalize.ts';
 import { foldNonDecomposingLatin } from '../latin-fold.ts';
 import { slugifySegment } from '../sync.ts';
@@ -188,13 +189,25 @@ export function isIdentityEntity(slug: string, type?: string | null): boolean {
   return !isHoldingSlug(slug) && ((type != null && IDENTITY_TYPES.has(type)) || IDENTITY_DIRS.some(dir => slug.startsWith(dir)));
 }
 
-const FACT_ENTITY_TYPES = new Set(['concept', 'project', 'deal']);
-const FACT_ENTITY_DIRS = ['hosts/', 'projects/', 'concepts/', 'deals/'];
+const FACT_ENTITY_TYPES = new Set(['concept', 'project', 'deal', 'team', 'product', 'service', 'org', 'yc', 'civic', 'entity', 'vendor', 'host']);
+const LEGACY_FACT_ENTITY_DIRS = ['hosts/', 'projects/', 'concepts/', 'deals/'];
+const TYPED_FACT_ENTITY_DIRS = ['teams/', 'products/', 'services/', 'vendors/'];
+const EXPLICIT_DOCUMENT_TYPES = new Set([
+  'meeting', 'conversation', 'transcript', 'email', 'slack', 'podcast', 'video', 'talk', 'media',
+  'writing', 'source', 'inbox', 'decision', 'event', 'daily', 'journal', 'memo', 'digest', 'summary',
+  'report', 'atom', 'question', 'session', 'thread', 'doc', 'document',
+]);
 
-/** Pages a fuzzy fact attribution may land on: entities, never meetings, notes or other documents. */
+/** Pages a fuzzy fact attribution may land on: entities, never meetings, nested notes or other documents. */
 export function isFactEntityPage(slug: string, type: string | null): boolean {
-  return !isHoldingSlug(slug) && (isIdentityEntity(slug, type) || (type != null && FACT_ENTITY_TYPES.has(type))
-    || FACT_ENTITY_DIRS.some(dir => slug.startsWith(dir)));
+  if (isHoldingSlug(slug)) return false;
+  if (type != null && EXPLICIT_DOCUMENT_TYPES.has(type)) return false;
+  if (type === 'note' && slug.indexOf('/') !== slug.lastIndexOf('/')) return false;
+  if (isIdentityEntity(slug, type)) return true;
+  if (type != null && FACT_ENTITY_TYPES.has(type)) return true;
+  if (LEGACY_FACT_ENTITY_DIRS.some(dir => slug.startsWith(dir))) return true;
+  return (type == null || type === '' || type === 'page' || type === 'note')
+    && TYPED_FACT_ENTITY_DIRS.some(dir => slug.startsWith(dir) && !slug.slice(dir.length).includes('/'));
 }
 
 function nameTokens(value: string): string {
@@ -225,6 +238,24 @@ export function sameEntityName(reference: string, candidateTitle: string | null 
  * and a merged company or a superseded decision is still a record of its own
  * unless it names a target.
  */
+const RETIRED_STATUS_RE = /(^|[^a-z])(alias|redirect|redirected)([^a-z]|$)/i;
+
+function jsonbText(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  return typeof value === 'string' ? value : JSON.stringify(value);
+}
+
+/** JS mirror of `retiredPageSql` and Rust `cli_reads/{entities,reads}.rs` (Postgres `jsonb ->> key` coercion and U+0020 `btrim`). */
+export function isRetiredPageFrontmatter(frontmatter: Record<string, unknown> | null | undefined): boolean {
+  if (!frontmatter || typeof frontmatter !== 'object') return false;
+  const canonical = jsonbText(frontmatter.canonical).toLowerCase();
+  if (canonical === 'false' || canonical === 'no') return true;
+  if (/[^ ]/.test(jsonbText(frontmatter.superseded_by))) return true;
+  if (/[^ ]/.test(jsonbText(frontmatter.merged_into))) return true;
+  if (RETIRED_STATUS_RE.test(jsonbText(frontmatter.status))) return true;
+  return false;
+}
+
 export function retiredPageSql(p: string): string {
   return `(lower(COALESCE(${p}.frontmatter->>'canonical', '')) IN ('false', 'no')
     OR btrim(COALESCE(${p}.frontmatter->>'superseded_by', '')) <> ''
@@ -254,20 +285,13 @@ export async function followRetirement(
   engine: BrainEngine,
   source_id: string,
   slug: string,
-  privacy = '',
+  privacy: RetirementPrivacy = 'none',
 ): Promise<{ slug: string; type: string | null } | null> {
   const seen = new Set<string>();
   let current: string | null = slug;
   while (current && !seen.has(current) && seen.size <= MAX_RETIREMENT_HOPS) {
     seen.add(current);
-    const [row]: Array<{ slug: string; type: string | null; retired: boolean; target: string | null }> = await engine.executeRaw(
-      `SELECT p.slug, p.type, ${retiredPageSql('p')} AS retired,
-              COALESCE(NULLIF(btrim(p.frontmatter->>'superseded_by'), ''), NULLIF(btrim(p.frontmatter->>'merged_into'), '')) AS target
-         FROM pages p
-        WHERE p.source_id = $1 AND p.slug = $2 AND p.deleted_at IS NULL ${privacy}
-        LIMIT 1`,
-      [source_id, current],
-    );
+    const row = await engine.readRetirementHop(source_id, current, privacy);
     if (!row) return null;
     if (!row.retired) return { slug: row.slug, type: row.type };
     current = row.target ? redirectSlug(row.target) : null;
@@ -280,7 +304,7 @@ async function canonicalPages(
   engine: BrainEngine,
   source_id: string,
   slugs: string[],
-  privacy = '',
+  privacy: RetirementPrivacy = 'none',
 ): Promise<Array<{ slug: string; type: string | null }>> {
   const out = new Map<string, { slug: string; type: string | null }>();
   for (const slug of new Set(slugs)) {
@@ -505,6 +529,7 @@ export async function resolveStrictEntityReference(
 ): Promise<StrictResolution> {
   const trimmed = raw.trim();
   if (!trimmed) return { slug: null, miss: 'no_page' };
+  const retirementPrivacy: RetirementPrivacy = opts.excludePrivate ? (opts.forCaller ? 'caller' : 'floor') : 'none';
   const privacy = opts.excludePrivate ? `AND ${opts.forCaller ? privatePagesFilterForCaller('p') : remoteReadFloorSql('p')}` : '';
   const live = async (slugs: string[]) => slugs.length === 0 ? [] : engine.executeRaw<{ slug: string; type: string | null }>(
     `SELECT p.slug, p.type FROM pages p
@@ -521,7 +546,7 @@ export async function resolveStrictEntityReference(
   const pick = async (found: Array<{ slug: string; type: string | null }>, arm: StrictResolutionArm): Promise<StrictResolution | null> => {
     if (found.length === 0) return null;
     // #6898: a retired page answers through its superseded_by target, which must be readable too.
-    const rows = await canonicalPages(engine, source_id, found.map(r => r.slug), privacy);
+    const rows = await canonicalPages(engine, source_id, found.map(r => r.slug), retirementPrivacy);
     if (rows.length === 0) return { slug: null, miss: 'not_entity' };
     if (rows.length > 1) {
       const sibling = await siblingCanonical(engine, source_id, rows.map(r => r.slug), { excludePrivate: opts.excludePrivate });

@@ -18,7 +18,12 @@ import type { ScopedReadRunner } from './cjk-search.ts';
  * statement's work_mem (KEYWORD_STATEMENT_SETTINGS: at the 4 MB default a common term's bitmap went lossy and
  * its sort spilled to disk); PGLite has neither.
  */
-export interface KeywordPagesDialect { statementTimeout?: string; statementSettings?: Readonly<Record<string, string>> }
+export interface KeywordPagesDialect { statementTimeout?: string; statementSettings?: Readonly<Record<string, string>>; preferIndex?: boolean }
+
+function parseTimeoutMs(raw: string): number {
+  const m = /^(\d+)\s*(ms|s)?$/i.exec(raw.trim());
+  return m ? Number(m[1]) * (m[2]?.toLowerCase() === 's' ? 1000 : 1) : Infinity;
+}
 
 /** Distinct pages matching the strict keyword query, at most KEYWORD_COUNT_CAP + 1. */
 export async function countKeywordPages(
@@ -26,9 +31,13 @@ export async function countKeywordPages(
 ): Promise<number> {
   const statement = buildKeywordCountStatement(query, opts);
   if (!statement) return 0;
-  const timeout = dialect.statementTimeout && dialect.timeoutMs ? `${Math.max(1, Math.floor(dialect.timeoutMs))}ms` : dialect.statementTimeout;
-  const rows = await scoped(async exec => (await exec.unsafe<{ n: number }>(statement.sql, statement.params)).rows,
-    timeout ? { statement_timeout: timeout, ...dialect.statementSettings } : undefined);
+  // A caller's bound (the wait left for a count) only shortens the configured keyword statement timeout, never lengthens it.
+  const timeout = dialect.statementTimeout && dialect.timeoutMs
+    ? `${Math.max(1, Math.min(Math.floor(dialect.timeoutMs), parseTimeoutMs(dialect.statementTimeout)))}ms` : dialect.statementTimeout;
+  const settings = timeout
+    ? { statement_timeout: timeout, ...dialect.statementSettings, ...(dialect.preferIndex && (statement.chunkDriven || statement.preferIndex) ? { enable_seqscan: 'off' } : {}) }
+    : undefined;
+  const rows = await scoped(async exec => (await exec.unsafe<{ n: number }>(statement.sql, statement.params)).rows, settings);
   return Number(rows[0]?.n ?? 0);
 }
 
@@ -46,9 +55,11 @@ export async function searchHandlePages(
   return readPages(scoped, buildKeywordHandlePagesStatement(query, handles, opts, limit), dialect);
 }
 
-async function readPages(scoped: ScopedReadRunner, statement: { sql: string; params: unknown[] } | null, dialect: KeywordPagesDialect): Promise<SearchResult[]> {
+async function readPages(scoped: ScopedReadRunner, statement: { sql: string; params: unknown[]; chunkDriven?: boolean; preferIndex?: boolean } | null, dialect: KeywordPagesDialect): Promise<SearchResult[]> {
   if (!statement) return [];
-  const rows = await scoped(async exec => (await exec.unsafe(statement.sql, statement.params)).rows,
-    dialect.statementTimeout ? { statement_timeout: dialect.statementTimeout, ...dialect.statementSettings } : undefined);
+  const settings = dialect.statementTimeout
+    ? { statement_timeout: dialect.statementTimeout, ...dialect.statementSettings, ...(dialect.preferIndex && (statement.chunkDriven || statement.preferIndex) ? { enable_seqscan: 'off' } : {}) }
+    : undefined;
+  const rows = await scoped(async exec => (await exec.unsafe(statement.sql, statement.params)).rows, settings);
   return rows.map(rowToSearchResult);
 }

@@ -6,8 +6,11 @@
 import type { BrainEngine } from '../core/engine.ts';
 import type { GBrainConfig } from '../core/config.ts';
 import { RELINK_DEFAULT_LIMIT, RELINK_DEFAULT_MAX_USD, runFactsRelink, type RelinkOptions, type RelinkReport } from '../core/facts/relink.ts';
+import { NON_NAME_TOKENS_ENV_VAR, parseNonNameTokens } from '../core/facts/subject-infer.ts';
 import { RELINK_REASONS, type RelinkReason } from '../core/facts/relink-reasons.ts';
 import { CONVERSATION_RELINK_PAGES, runConversationRelink, type ConversationRelinkReport } from '../core/facts/conversation-relink.ts';
+import { runOwnerFactRelink, runOwnerMoveEntity } from '../core/facts/owner-relink.ts';
+import { shellQuote } from '../core/agent-output.ts';
 import { DEFAULT_MAX_RESUBMITS, FACTS_ABSORB_RETRY_MAX_KEY, factsRetryDeadCommand, readDeadFactsAbsorbRetry, updateDeadFactsAbsorbKeys } from '../core/facts/dead-absorb-retry.ts';
 
 export function factsHelpText(): string {
@@ -43,6 +46,19 @@ gbrain facts relink --conversation [--unbacked] [--source <id>] [--slugs <a,b>] 
   resolves to (exact slug, unique basename, unique alias or the same name);
   preview with --dry-run first.
 
+gbrain facts relink --owner [--source <id>] [--slugs <a,b>] [--limit <n>] [--apply] [--json]
+  Preview-first repair for conversation facts left unlinked with "speaker
+  unknown" before speaker_owner existed. Links only rows whose page now carries
+  a trusted speaker_owner marker and proves the row's window (no model call,
+  $0); rows whose owner subject came only from mention inference stay unlinked
+  and list the paid re-extraction preview. Applies only with --apply.
+
+gbrain facts relink --owner --move-entity [--source <id>] [--from <slug>] [--limit <n>] [--apply --expect <hash>] [--json]
+  Preview-first move of active derived conversation facts off a prior or
+  alternate owner entity onto the current owner entity after an owner-page flip
+  (reported by gbrain doctor --only owner_identity). Applies only with
+  --apply --expect <hash>.
+
 Relink never creates pages and never supersedes a fact. Exact duplicates are
 retired (expired, kept in history). Linked facts are queued for the System One
 conflict sweep when that slot is on. Free tiers cost nothing; the model tier
@@ -66,7 +82,8 @@ gbrain facts retry-dead --clear <key>|--all [--json]
 interface ParsedArgs { opts: Omit<RelinkOptions, 'config'>; json: boolean; error?: string }
 
 function parseRelinkArgs(args: string[], sourceId: string): ParsedArgs {
-  const opts: Omit<RelinkOptions, 'config'> = { sourceId, maxUsd: RELINK_DEFAULT_MAX_USD };
+  const envTokens = [...parseNonNameTokens(process.env[NON_NAME_TOKENS_ENV_VAR])];
+  const opts: Omit<RelinkOptions, 'config'> = { sourceId, maxUsd: RELINK_DEFAULT_MAX_USD, ...(envTokens.length ? { nonNameTokens: envTokens } : {}) };
   let json = false;
   const value = (i: number, flag: string): string => {
     const v = args[i + 1];
@@ -141,9 +158,22 @@ export function formatRelinkReport(report: RelinkReport, args: string[]): string
     for (const [reason, n] of skipped.sort((a, b) => b[1] - a[1])) lines.push(`  ${reason}: ${n}. ${RELINK_REASONS[reason].fix}`);
   }
   if (report.fence_owned) lines.push(`  fence_owned: ${report.fence_owned} (not examined). ${RELINK_REASONS.fence_owned.fix}`);
+  if (report.model_diagnostics?.length) {
+    lines.push(`Model diagnostics (first ${report.model_diagnostics.length} batch issue(s)):`);
+    for (const d of report.model_diagnostics) {
+      const tokens = d.reasoning_tokens !== undefined ? `${d.output_tokens} (reasoning ${d.reasoning_tokens})` : String(d.output_tokens);
+      const retryTag = d.retried ? ', retried' : '';
+      const preview = d.snippet ? `, preview: ${JSON.stringify(d.snippet)}` : '';
+      lines.push(`  ${d.kind}: stop_reason=${d.stop_reason}, output_tokens=${tokens}, max_tokens=${d.max_tokens}, response_chars=${d.response_chars}${retryTag}${preview}`);
+    }
+  }
+  if (report.vetoed_tokens?.length) {
+    const top = report.vetoed_tokens.slice(0, 10).map(v => `${v.token} (${v.count})`).join(', ');
+    lines.push(`Top vetoed tokens: ${top}`);
+  }
   for (const [outcome, list] of Object.entries(report.examples)) {
     lines.push(`Examples (${outcome}):`);
-    for (const e of list) lines.push(`  #${e.id} ${e.fact}${e.target ? ` -> ${e.target}` : ''}`);
+    for (const e of list) lines.push(`  #${e.id} ${e.fact}${e.target ? ` -> ${e.target}` : ''}${e.vetoed_by?.length ? ` [vetoed by: ${e.vetoed_by.join(', ')}]` : ''}`);
   }
   if (report.stopped) lines.push(`Stopped early: ${report.stopped}.`);
   const next = continuation(report, args);
@@ -190,6 +220,125 @@ async function runConversation(engine: BrainEngine, args: string[], config: GBra
   return 0;
 }
 
+function quoteArgv(argv: readonly string[]): string {
+  return shellQuote(argv);
+}
+
+export function formatOwnerRelinkReport(r: Awaited<ReturnType<typeof runOwnerFactRelink>>): string {
+  const lines = [
+    r.dry_run
+      ? `Preview: ${r.eligible} owner fact(s) in source ${r.source_id} can be linked to ${r.to_entity} (estimated spend: $${r.estimated_spend_usd.toFixed(2)}).`
+      : `Linked ${r.linked} owner fact(s) to ${r.to_entity} in source ${r.source_id}${r.changed ? ` (${r.changed} changed before write; run again)` : ''}.`,
+  ];
+  const skipped = Object.entries(r.skipped).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
+  if (skipped.length) {
+    lines.push('Skipped:');
+    for (const [reason, count] of skipped) lines.push(`  ${reason}: ${count}`);
+  }
+  if (r.dry_run && r.eligible > 0) lines.push(`Apply with:\n  ${quoteArgv(r.apply_argv)}`);
+  if (r.reextract_slugs.length && r.paid_reextract_preview_argv) {
+    lines.push(`Owner-mention rows need re-extraction (paid); preview first:\n  ${quoteArgv(r.paid_reextract_preview_argv)}`);
+  }
+  return lines.join('\n');
+}
+
+export function formatOwnerMoveReport(r: Awaited<ReturnType<typeof runOwnerMoveEntity>>): string {
+  const from = r.from_entities.length ? r.from_entities.join(', ') : 'none';
+  const lines = [
+    r.dry_run
+      ? `Preview: ${r.eligible} owner fact(s) in source ${r.source_id} can move from ${from} to ${r.to_entity} (estimated spend: $${r.estimated_spend_usd.toFixed(2)}).`
+      : `Moved ${r.moved} owner fact(s) to ${r.to_entity} in source ${r.source_id}${r.changed ? ` (${r.changed} changed before write; preview again)` : ''}.`,
+  ];
+  if (r.advance_empty_record && r.dry_run) {
+    lines.push(`No active derived owner facts remain on ${from}; applying advances the recorded owner entity to ${r.to_entity}.`);
+  }
+  if (r.excluded_fenced || r.excluded_non_conversation) {
+    lines.push(`Not moved (out of scope): ${r.excluded_fenced} fenced, ${r.excluded_non_conversation} non-conversation.`);
+  }
+  if (r.slot_collisions) lines.push(`Duplicate claim slots that will collapse on move: ${r.slot_collisions}.`);
+  const skipped = Object.entries(r.skipped).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
+  if (skipped.length) {
+    lines.push('Skipped:');
+    for (const [reason, count] of skipped) lines.push(`  ${reason}: ${count}`);
+  }
+  if (r.dry_run) {
+    lines.push(`Preview hash: ${r.preview_hash}`);
+    if (r.eligible > 0 || r.advance_empty_record) {
+      lines.push(`Apply with:\n  ${quoteArgv(r.apply_argv)}`);
+      if (r.has_more) lines.push('More facts remain after this batch; preview again after applying.');
+    }
+  }
+  return lines.join('\n');
+}
+
+/** GST-3216 `--owner` (and `--move-entity`): preview-first owner fact relink and entity-flip move. */
+async function runOwner(engine: BrainEngine, args: string[], config: GBrainConfig, sourceId: string, brainFlag?: string): Promise<number> {
+  let targetSource = sourceId;
+  let slugs: string[] | undefined;
+  let from: string | undefined;
+  let limit: number | undefined;
+  let moveEntity = false;
+  let apply = false;
+  let dryRunFlag = false;
+  let expect: string | undefined;
+  let json = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    const v = args[i + 1];
+    if (a === '--owner') continue;
+    if (a === '--json') json = true;
+    else if (a === '--move-entity') moveEntity = true;
+    else if (a === '--apply') apply = true;
+    else if (a === '--dry-run') dryRunFlag = true;
+    else if (a === '--source' || a === '--slugs' || a === '--from' || a === '--limit' || a === '--expect') {
+      if (v === undefined || v.startsWith('--')) {
+        console.error(`gbrain facts relink --owner: ${a} requires a value`);
+        return 1;
+      }
+      if (a === '--source') targetSource = v;
+      else if (a === '--slugs') slugs = v.split(',').map(s => s.trim()).filter(Boolean);
+      else if (a === '--from') from = v;
+      else if (a === '--expect') expect = v;
+      else {
+        const parsed = Number(v);
+        if (!Number.isSafeInteger(parsed) || parsed < 1) {
+          console.error(`gbrain facts relink --owner: --limit must be a positive whole number (got ${v})`);
+          return 1;
+        }
+        limit = parsed;
+      }
+      i++;
+    } else {
+      console.error(`gbrain facts relink --owner: unknown flag ${a} (takes --move-entity, --source, --slugs, --from, --limit, --dry-run, --apply, --expect, --json)`);
+      return 1;
+    }
+  }
+  if (apply && dryRunFlag) {
+    console.error('gbrain facts relink --owner: pass either --dry-run or --apply, not both.');
+    return 1;
+  }
+  if (moveEntity) {
+    if (slugs) {
+      console.error('gbrain facts relink --owner --move-entity: --slugs is not supported with --move-entity (use --from and --limit).');
+      return 1;
+    }
+    if (!apply && expect) {
+      console.error('gbrain facts relink --owner --move-entity: --expect requires --apply.');
+      return 1;
+    }
+    const report = await runOwnerMoveEntity(engine, config, { sourceId: targetSource, from, limit, apply, expect, brainFlag });
+    console.log(json ? JSON.stringify(report, null, 2) : formatOwnerMoveReport(report));
+    return 0;
+  }
+  if (from || expect) {
+    console.error('gbrain facts relink --owner: --from and --expect are only valid with --move-entity.');
+    return 1;
+  }
+  const report = await runOwnerFactRelink(engine, config, { sourceId: targetSource, slugs, limit, apply, brainFlag });
+  console.log(json ? JSON.stringify(report, null, 2) : formatOwnerRelinkReport(report));
+  return 0;
+}
+
 /** C-9: the dead facts-absorb retry set (src/core/facts/dead-absorb-retry.ts). Exit 1 on a usage error. */
 async function runRetryDead(engine: BrainEngine, args: string[]): Promise<number> {
   if (args.includes('--help') || args.includes('-h')) { console.log(factsHelpText()); return 0; }
@@ -219,7 +368,7 @@ async function runRetryDead(engine: BrainEngine, args: string[]): Promise<number
 }
 
 /** Exit code: 0 for complete and partial runs (limit or budget), 1 for usage errors. */
-export async function runFactsCommand(engine: BrainEngine, args: string[], config: GBrainConfig, sourceId: string): Promise<number> {
+export async function runFactsCommand(engine: BrainEngine, args: string[], config: GBrainConfig, sourceId: string, brainFlag?: string): Promise<number> {
   const sub = args[0];
   if (!sub || sub === '--help' || sub === '-h') {
     console.log(factsHelpText());
@@ -235,6 +384,11 @@ export async function runFactsCommand(engine: BrainEngine, args: string[], confi
     console.log(factsHelpText());
     return 0;
   }
+  if (rest.includes('--owner') && rest.includes('--conversation')) {
+    console.error('gbrain facts relink: pass either --owner or --conversation, not both.');
+    return 1;
+  }
+  if (rest.includes('--owner')) return runOwner(engine, rest, config, sourceId, brainFlag);
   if (rest.includes('--conversation')) return runConversation(engine, rest, config, sourceId);
   const parsed = parseRelinkArgs(rest, sourceId);
   if (parsed.error) {

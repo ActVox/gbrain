@@ -17,7 +17,7 @@ import { resolveSourceId } from '../core/source-resolver.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { readPrimaryEmbeddingStores, readStoredEmbeddingIdentity } from '../core/stored-embedding-identity.ts';
 import { deferInitJsonError, flushInitJsonResult, initJsonError, setInitJsonResult, writeDeferredInitJsonError } from './init-json.ts';
-import { deferredEmbeddingHint, firstRunBundle, firstRunJson, harnessRegistrationCommand } from './init-first-run.ts';
+import { deferredEmbeddingHint, firstRunBundle, firstRunJson } from './init-first-run.ts';
 import { keptEngineConfig, reportKeptRustBrain } from './init-existing-engine.ts';
 import { keptEmbeddingIdentity, keptEmbeddingNotice, recordInitEmbedding } from './init-embedding-plane.ts';
 import { writeCliNotices } from '../core/interop-notices.ts';
@@ -30,6 +30,7 @@ import type { McpSurface } from '../mcp/surface.ts';
 export async function runInit(args: string[]) {
   const fresh = !existsSync(configPath());
   await runInitBranches(args);
+  await (await import('./init-first-value.ts')).finishFirstRun(args.includes('--json'));
   if (fresh && existsSync(configPath())) (await import('../core/funnel.ts')).recordFunnelEvent('clean_install');
   if (args.includes('--json')) await flushInitJsonResult();
 }
@@ -92,19 +93,12 @@ async function runInitBranches(args: string[]) {
     return initRemoteMcp({ args, jsonOutput, isForce, isNonInteractive });
   }
 
-  // Re-run guard (A8): if thin-client config is already present, refuse to
-  // create a local engine without --force. Catches the scripted-setup-loop
-  // friction (running setup-gbrain repeatedly on a thin-client machine).
+  // Re-run & host-only guard (A8 + GST-6066): refuse non---mcp-only init on thin clients (incl. --migrate-only & active/prepared launcher-root --force).
   const existing = loadConfigFileOnly();
-  if (isThinClient(existing) && !isForce && !isMigrateOnly) {
-    const url = existing!.remote_mcp!.mcp_url;
-    const msg = `Thin-client config already present at ${configPath()} (remote_mcp.mcp_url=${url}).\n` +
-      `Re-init would create a local engine and conflict with the remote MCP setup.\n` +
-      `Use --force to overwrite, or \`gbrain init --mcp-only --force\` to refresh thin-client config.`;
-    if (jsonOutput) process.exit(initJsonError({ status: 'error', reason: 'thin_client_config_present', mcp_url: url, message: msg }, 'config_error', msg,
-      'Pass --force to overwrite, or run `gbrain init --mcp-only --force` to refresh the thin-client config.'));
-    console.error(msg);
-    process.exit(1);
+  const { readActiveLauncherReceipt, refuseThinClientInit } = await import('./thin-client-routing.ts');
+  const receipt = await readActiveLauncherReceipt(gbrainPath('harness-connection.json'));
+  if (receipt.active || (isThinClient(existing) && (isMigrateOnly || !isForce))) {
+    await refuseThinClientInit(existing?.remote_mcp?.mcp_url ?? receipt.mcpUrl ?? '(harness-connection.json)', { configFile: configPath(), isLauncherRoot: receipt.active, isMigrateOnly, jsonOutput, launcherHarness: receipt.harness, launcherRoot: receipt.root });
   }
 
   // Schema-only path: apply initSchema against the already-configured engine
@@ -1035,7 +1029,7 @@ async function initRemoteMcp(opts: {
     console.log('Next steps:');
     console.log(`  1. Configure your agent's MCP client to point at ${config.remote_mcp!.mcp_url} (Claude Desktop / Hermes / openclaw).`);
     console.log('  2. Run `gbrain doctor` to re-verify connectivity at any time.');
-    console.log('  3. Run `gbrain remote ping` after writing markdown if you want the host to re-index immediately (Tier B).');
+    console.log('  3. Run `gbrain remote ping` to verify connectivity, or `gbrain jobs submit sync` (admin + git-backed source) to enqueue a host sync.');
   }
 }
 
@@ -1092,10 +1086,7 @@ async function assertInitEmbeddingIdentity(engine: BrainEngine, model: string | 
   const stored = await readStoredEmbeddingIdentity(engine);
   if (stored?.model === model) return;
   for (const table of await readPrimaryEmbeddingStores(engine)) {
-    const rows = await engine.executeRaw<{ present: boolean }>(
-      `SELECT EXISTS (SELECT 1 FROM ${table} WHERE embedding IS NOT NULL) AS present`,
-    );
-    if (rows[0]?.present) {
+    if (await engine.hasStoredVectors(table)) {
       throw new Error('Existing vectors belong to a different or unrecorded embedding model. Re-initialization cannot change their identity, even at the same width. Run gbrain migrate embeddings --status and preview an explicit migration with --dry-run.');
     }
   }
@@ -1334,7 +1325,7 @@ export async function initPGLite(opts: {
       writeCliNotices(await firstRunBundle(engine, searchMode, registrationSurface));
 
       // The single primary action, last-on-screen.
-      printMemoryVerbsQuickstart({ emptyBrain: stats.page_count === 0, onPglite: true, keyless: config.embedding_disabled === true });
+      (await import('./init-first-value.ts')).deferQuickstart({ emptyBrain: stats.page_count === 0, onPglite: true, keyless: config.embedding_disabled === true, surface: registrationSurface });
     }
   } finally {
     try { await engine.disconnect(); } catch { /* best-effort */ }
@@ -1343,40 +1334,8 @@ export async function initPGLite(opts: {
 
 const INIT_EMBEDDING_HINT = 'Pick an embedding model whose dimensions match (`gbrain init --help`), or pass --no-embedding for a keyless brain.';
 
-/**
- * MEMORY_VERBS v1 quickstart funnel (E3 + D4B + T1 consent). Printed LAST in
- * both init epilogues as the ONE primary action. The copy-next block is
- * three commands (codex DX 9): wire the harness (the readiness
- * `harness_wiring` fix: absolute binary, `--surface full` or init's `--surface`), save an
- * install-check marker (never a made-up fact about the user), and recall it.
- * The demo uses the facts arm only, so it works with NO embedding key [F-B]. Secondary paths (import, migrate) ride a single terse
- * "More:" footer so they never compete with the primary action.
- */
 let registrationSurface: McpSurface | undefined;
 let searchModeChoice: import('./init-mode-picker.ts').SearchModeChoice = {};
-function printMemoryVerbsQuickstart(opts: { emptyBrain?: boolean; onPglite?: boolean; keyless?: boolean } = {}): void {
-  const register = harnessRegistrationCommand(registrationSurface);
-  console.log('');
-  console.log(`→ Do this next — give your agent memory (copy these ${register ? 'three' : 'two'} commands):`);
-  if (register) console.log(`  ${register}`);
-  else console.log('  (register gbrain with your agent app first: install gbrain globally so the registration can use its absolute path, then follow docs/protocol/MEMORY_VERBS_v1.md)');
-  console.log('  gbrain remember "gbrain install check" --provenance install-check');
-  console.log('  gbrain recall --query "gbrain install check"');
-  console.log('Then ask your agent in a NEW session to recall "gbrain install check" — it remembers. Ask it to forget that fact afterwards.');
-  console.log('');
-  console.log('Note: memories agents save are readable by every agent connected to');
-  console.log('this brain; use visibility:"private" for local-only facts.');
-  console.log('Other harnesses (Codex, OpenClaw): docs/protocol/MEMORY_VERBS_v1.md');
-  console.log('If `claude` is not found: install Claude Code first, or use the per-harness blocks in that doc.');
-  // Secondary paths, one line, clearly subordinate to the action above.
-  console.log('');
-  console.log(
-    'More: ' +
-      (opts.emptyBrain ? `bulk-load notes \`gbrain import <dir>${opts.keyless ? ' --no-embed' : ''}\` · ` : '') +
-      (opts.onPglite ? 'scale up `gbrain migrate --to postgres --plan` · ' : '') +
-      'health `gbrain doctor`',
-  );
-}
 
 /**
  * db-availability loop (5a): typed failure for initPostgresCore. The ladder
@@ -1663,7 +1622,7 @@ export async function initPostgresCore(opts: {
       writeCliNotices(await firstRunBundle(engine, searchMode, registrationSurface));
 
       // The single primary action, last-on-screen.
-      printMemoryVerbsQuickstart({ emptyBrain: stats.page_count === 0 });
+      (await import('./init-first-value.ts')).deferQuickstart({ emptyBrain: stats.page_count === 0, surface: registrationSurface });
     }
   } finally {
     try { await engine.disconnect(); } catch { /* best-effort */ }
@@ -1891,8 +1850,8 @@ OPTIONS
   --chat-model <PROVIDER:MODEL>
                         Default subagent driver (v0.27+)
   --no-embedding        Defer embedding setup (skips the embedding-key check)
-  --surface <verbs|starter|full>  Tool surface the printed harness registration pins, listed in full
-                                  (default per harness: Codex full; others starter, listing the memory verbs and request_tools)
+  --surface <verbs|core|starter|full>  Tool surface the printed harness registration pins, listed in full
+                                  (default per harness: Codex core; others starter, listing the memory verbs and request_tools)
   --search-mode <conservative|balanced|tokenmax>  Record the operator's search mode (no first-run ask; an existing brain's mode needs --force)
   --skip-embed-check    Skip the init-time embedding-key validation (config +
                         live test-embed). Also via GBRAIN_INIT_SKIP_EMBED_CHECK=1

@@ -7,15 +7,15 @@ import { cliChildStdio, jsonRequested, setCliExitVerdict, writeJsonDocument } fr
 import { opError, type OperationError } from '../core/ops/contract.ts';
 import { writeCliError } from '../cli/cli-error.ts';
 import { VERSION } from '../version.ts';
-import type { InteractiveProbe } from '../core/interaction.ts';
+import { isHumanStderr, isHumanStdout, type InteractiveProbe } from '../core/interaction.ts';
 import { forwardProgressPast, hostWorkOwedForVersion, hostWorkOwedMessage, indexCompletedEntries, migrationLedgerSummary, wedgedLedgerHint } from '../core/migration-ledger.ts';
 import { loadCompletedMigrations } from '../core/preferences.ts';
 import { MIGRATIONS_RUNNING_EXIT_CODE, readMigrationLockHolder } from '../core/migration-orchestration-lock.ts';
-import { loadConfig, gbrainPath } from '../core/config.ts';
+import { isThinClient, loadConfig, gbrainPath } from '../core/config.ts';
 import { clearSnooze, clearUpdateCache, currentReleaseChannel, writeJustUpgraded, writeSwapReceipt, type ReleaseChannel } from '../core/self-upgrade.ts';
 import { handleRestartOnly, preflightHostRestart } from './upgrade-restart.ts';
 import { resolveStableRelease } from '../core/stable-channel.ts';
-import { channelTarget, runUpgradeDryRun } from './upgrade-channel.ts';
+import { channelTarget, resolveAlphaChannelPin, runUpgradeDryRun, upstreamChannelPin } from './upgrade-channel.ts';
 export { parseChannelArg, resolveStableRelease } from '../core/stable-channel.ts';
 import { MOVEMENT_SUPERVISOR_STEP } from './movement-step.ts';
 import {
@@ -28,6 +28,8 @@ import {
   type TargetFloor,
 } from '../core/bun-floor.ts';
 import { askBunForBinDir, bunShimDir, moveAsideOrphanedShim, shimLinked } from './upgrade-windows-shim.ts';
+import { printAlphaBinaryFailure, printStableBinaryFailure } from './upgrade-binary-hints.ts';
+export { binaryKeyRecoveryHint } from './upgrade-binary-hints.ts';
 
 const GBRAIN_GITHUB_REPO = 'garrytan/gbrain';
 
@@ -118,7 +120,7 @@ export async function runUpgrade(args: string[], opts: { targetVersion?: string 
       console.log('Upgrading via bun...');
       const bunGlobalRoot = resolveBunGlobalRoot();
       const pinned = await replacePinnedInstall(bunGlobalRoot, opts.targetVersion ?? null, { oldVersion, upgradeEnv, checkBunFloor, recovery, phase: 'pinned-reinstall' });
-      if (pinned) { if (pinned === 'refused') return; upgraded = pinned === 'installed'; break; }
+      if (pinned) { if (pinned === 'current') writeSwapReceipt({ outcome: 'not_installed', from: oldVersion, installed: oldVersion }); if (pinned === 'refused' || pinned === 'current') return; upgraded = pinned === 'installed'; break; }
       if (checkBunFloor && refuseForBunFloor(await readPackageTarget(globalGbrainSpec(bunGlobalRoot)), opts.targetVersion)) return;
       try {
         execFileSync('bun', ['update', BUN_BACKEND, 'gbrain'], { cwd: bunGlobalRoot, env: upgradeEnv, stdio: 'inherit', timeout: 120_000 });
@@ -138,51 +140,23 @@ export async function runUpgrade(args: string[], opts: { targetVersion?: string 
       // (darwin-arm64, linux-x64). Other platforms have no asset → notify.
       const { runBinarySelfUpdate } = await import('../core/binary-self-update.ts');
       console.log('Updating gbrain binary (atomic download + replace)...');
-      const result = await runBinarySelfUpdate();
+      const result = await runBinarySelfUpdate(process.execPath, { currentVersion: oldVersion });
       if (result.ok) {
         upgraded = true;
+      } else if (result.reason === 'already_newer' || result.reason === 'concurrent_newer') {
+        console.log(result.reason === 'concurrent_newer'
+          ? `${result.error ?? 'Another upgrade already installed a newer gbrain binary'}; existing binary unchanged.`
+          : `Already running gbrain ${oldVersion}, which is newer than the latest published release${result.targetVersion ? ` (${result.targetVersion})` : ''}; existing binary unchanged.`);
+        return;
       } else if (result.reason === 'unsupported_platform' || result.reason === 'no_asset') {
         console.log('No published binary for this platform/arch.');
         console.log('Download the latest binary from GitHub Releases:');
         console.log('  https://github.com/garrytan/gbrain/releases');
-      } else if (
-        result.reason === 'integrity_failed' ||
-        result.reason === 'integrity_unavailable' ||
-        result.reason === 'version_mismatch'
-      ) {
-        // Fail-closed: the downloaded binary was never installed (renamed over
-        // the live path). "signed" is intentionally omitted — we match against
-        // the build-provenance attestation's digest + builder identity fetched
-        // over TLS from the GitHub API; we do NOT independently verify the
-        // Sigstore signature chain (see src/core/binary-self-update.ts header).
-        const detail =
-          result.reason === 'integrity_failed'
-            ? 'the downloaded binary did not match its build-provenance attestation (digest/builder mismatch)'
-            : result.reason === 'version_mismatch'
-              ? 'the downloaded binary reported a different version than the release it was fetched for (possible downgrade)'
-              : 'the build-provenance attestation could not be fetched (offline, rate-limited, or missing)';
-        console.error(`Binary self-update rejected — integrity not confirmed: ${detail}.`);
-        console.error('Your existing binary is unchanged and the download was discarded.');
-        console.error('Retry later, or download + verify manually:');
-        console.error('  https://github.com/garrytan/gbrain/releases');
-        recordUpgradeError({
-          phase: 'binary-self-update',
-          fromVersion: oldVersion,
-          toVersion: opts.targetVersion ?? result.targetVersion ?? 'unknown',
-          error: result.reason,
-          recover: 'Integrity check failed; existing binary retained. Retry or download manually.',
-        });
       } else {
-        console.error(`Binary self-update failed (${result.reason}${result.error ? `: ${result.error}` : ''}).`);
-        console.error('Your existing binary is unchanged. Download manually if needed:');
-        console.error('  https://github.com/garrytan/gbrain/releases');
-        recordUpgradeError({
-          phase: 'binary-self-update',
-          fromVersion: oldVersion,
-          toVersion: opts.targetVersion ?? result.targetVersion ?? 'unknown',
-          error: `${result.reason}${result.error ? `: ${result.error}` : ''}`,
-          recover: 'Download from https://github.com/garrytan/gbrain/releases',
-        });
+        const toVersion = opts.targetVersion ?? result.targetVersion;
+        const { error, recover } = printAlphaBinaryFailure({ ...result, targetVersion: toVersion });
+        recordUpgradeError({ phase: 'binary-self-update', fromVersion: oldVersion, toVersion: toVersion ?? 'unknown', error, recover });
+        setCliExitVerdict(1);
       }
       break;
     }
@@ -317,7 +291,9 @@ export async function runUpgrade(args: string[], opts: { targetVersion?: string 
       fromVersion: oldVersion,
       toVersion: newVersion,
       error: e instanceof Error ? e.message : String(e),
-      recover: 'Run: gbrain apply-migrations --yes',
+      recover: isThinClient(loadConfig())
+        ? 'Re-run: gbrain post-upgrade (database migrations run on the brain host)'
+        : 'Run: gbrain apply-migrations --yes',
     });
   }
   // Run features scan to show what's new and what to fix
@@ -350,7 +326,12 @@ function restartOntoNewBuild([gbrain, ...entry]: string[], stopMcp: boolean, new
  * release (remove, then add the tag). null when the install is not pinned, or a requested version is not published (#6662
  * then reports it after the no-op update).
  */
-async function replacePinnedInstall(globalRoot: string, requested: string | null, ctx: StableInstallContext): Promise<'installed' | 'failed' | 'refused' | null> {
+async function replacePinnedInstall(globalRoot: string, requested: string | null, ctx: StableInstallContext): Promise<'installed' | 'failed' | 'refused' | 'current' | null> {
+  const channelPin = upstreamChannelPin(globalGbrainSpec(globalRoot));
+  if (channelPin) {
+    const decision = resolveAlphaChannelPin(channelPin, requested, ctx.oldVersion, probeReleaseTag, latestPublishedVersion);
+    return decision.kind === 'replace' ? installStableRelease('bun', { version: decision.target, commit: '' }, ctx) : decision.kind;
+  }
   const pin = bunGlobalExactTagPin(globalRoot, true);
   const plan = pin ? planPinnedReinstall(requested, ctx.oldVersion) : null;
   if (!plan?.version || plan.unpublished) return null;
@@ -376,10 +357,14 @@ async function installStableRelease(method: string, target: { version: string; c
   if (ctx.checkBunFloor && method !== 'binary' && refuseForBunFloor(await readPackageTarget(spec), target.version)) return 'refused';
   if (method === 'binary') {
     const { runBinarySelfUpdate, fetchReleaseByTag } = await import('../core/binary-self-update.ts');
-    const result = await runBinarySelfUpdate(process.execPath, { fetchRelease: () => fetchReleaseByTag(`v${target.version}`) });
+    const result = await runBinarySelfUpdate(process.execPath, { currentVersion: ctx.oldVersion, expectedVersion: target.version, fetchRelease: () => fetchReleaseByTag(`v${target.version}`) });
     if (result.ok) return 'installed';
-    console.error(`Binary self-update to the stable release ${target.version} failed (${result.reason}${result.error ? `: ${result.error}` : ''}). Your existing binary is unchanged.`);
-    recordUpgradeError({ phase: 'binary-self-update', fromVersion: ctx.oldVersion, toVersion: target.version, error: `${result.reason}`, recover: 'Retry gbrain upgrade --channel stable, or download the release asset manually.' });
+    if (result.reason === 'concurrent_newer') {
+      console.log(`${result.error ?? 'Another upgrade already installed a newer gbrain binary'}; existing binary unchanged.`);
+      return 'refused';
+    }
+    const { error, recover } = printStableBinaryFailure(target.version, result);
+    recordUpgradeError({ phase: 'binary-self-update', fromVersion: ctx.oldVersion, toVersion: target.version, error, recover });
     setCliExitVerdict(1);
     return 'failed';
   }
@@ -458,7 +443,12 @@ export async function readInstallTargetFloor(method: string, channel: ReleaseCha
     const link = detectBunLink();
     return link ? readBunLinkTarget(link.repoRoot).target : { ok: false, failedRead: 'the bun-link source clone could not be found' };
   }
-  return readPackageTarget(method === 'bun' ? globalGbrainSpec(resolveBunGlobalRoot()) : null);
+  const spec = method === 'bun' ? globalGbrainSpec(resolveBunGlobalRoot()) : null;
+  if (upstreamChannelPin(spec)) {
+    const version = latestPublishedVersion();
+    return version ? readPackageTarget(`github:${GBRAIN_GITHUB_REPO}#v${version}`) : { ok: false, failedRead: "the alpha channel's latest published release could not be resolved" };
+  }
+  return readPackageTarget(spec);
 }
 
 /**
@@ -562,6 +552,9 @@ export async function describeMigrationFailure(error: unknown, newVersion: strin
     const holder = config ? await readMigrationLockHolder(config) : null;
     return `Migrations: running (host ${holder?.host ?? 'unknown'}, pid ${holder?.pid ?? 'unknown'}) in another apply-migrations. `
       + 'Wait for it to finish; `gbrain doctor` shows migration progress.';
+  }
+  if (isThinClient(loadConfig())) {
+    return 'Migrations: post-upgrade did not finish on this thin-client install; local database migrations do not run here (run `gbrain apply-migrations --yes` on the brain host if host migrations are pending).';
   }
   const ledger = newVersion ? loadCompletedMigrations() : [];
   const history = indexCompletedEntries(ledger);
@@ -835,14 +828,14 @@ function saveUpgradeState(oldVersion: string, newVersion: string) {
 /**
  * The search-mode banner for a brain that never chose a mode (copy: core/search/mode-advice.ts).
  */
-export async function printSearchModeUpgradeBanner(engine: BrainEngine): Promise<void> {
+export async function printSearchModeUpgradeBanner(engine: BrainEngine, opts: { json?: boolean } = {}): Promise<void> {
   // One-shot: fires at most once per install (state persisted via `search.mode_upgrade_notice_shown`).
   // A brain with no search.mode resolves to the default (balanced); the banner says so and relays the matrix.
   try {
     const shown = await engine.getConfig('search.mode_upgrade_notice_shown');
     const existingMode = await engine.getConfig('search.mode');
     if (shown !== 'true' && !existingMode) {
-      await printSearchModeBanner();
+      await printSearchModeBanner(opts.json);
       await engine.setConfig('search.mode_upgrade_notice_shown', 'true');
     }
   } catch {
@@ -979,7 +972,9 @@ export async function runPostUpgrade(args: string[] = []): Promise<void> {
     // to retry.
     const msg = e instanceof Error ? e.message : String(e);
     console.error(`\napply-migrations failed: ${msg}`);
-    console.error('Run `gbrain apply-migrations --yes` manually to retry.');
+    console.error(isThinClient(loadConfig())
+      ? 'Re-run `gbrain post-upgrade` after fixing local permissions (database migrations run on the brain host).'
+      : 'Run `gbrain apply-migrations --yes` manually to retry.');
     report.warnings.push(`apply-migrations failed: ${msg}`);
   }
 
@@ -993,10 +988,12 @@ export async function runPostUpgrade(args: string[] = []): Promise<void> {
   // A1's hasPendingMigrations probe in connectEngine is belt-and-suspenders
   // for any path that bypasses upgrade (autopilot, direct CLI on stale brain).
   try {
-    const { loadConfig: lcSchema, toEngineConfig: toCfgSchema } = await import('../core/config.ts');
+    const { loadConfig: lcSchema, toEngineConfig: toCfgSchema, isThinClient: isThinSchema } = await import('../core/config.ts');
     const { createEngine } = await import('../core/engine-factory.ts');
     const cfgSchema = lcSchema();
-    if (cfgSchema) {
+    if (cfgSchema && isThinSchema(cfgSchema)) {
+      report.schema = 'skipped_thin_client';
+    } else if (cfgSchema) {
       const engine = await createEngine(toCfgSchema(cfgSchema));
       try {
         await engine.connect(toCfgSchema(cfgSchema));
@@ -1005,7 +1002,7 @@ export async function runPostUpgrade(args: string[] = []): Promise<void> {
         report.schema = 'up_to_date';
 
         // v0.32.3 search-lite mode banner (one-shot, `search.mode_upgrade_notice_shown`).
-        await printSearchModeUpgradeBanner(engine);
+        await printSearchModeUpgradeBanner(engine, { json });
 
         // #5876: auto_chronicle now defaults on; one-shot [AGENT] cost + opt-out notice, best-effort.
         await (await import('../core/chronicle/upgrade-notice.ts')).printAutoChronicleUpgradeNotice(engine);
@@ -1095,8 +1092,8 @@ export async function runPostUpgrade(args: string[] = []): Promise<void> {
             if (isTty) {
               enabled = await promptEnableSkillPublishing();
             } else {
-              console.log('[AGENT] Relay this to your operator. Recommended: enable it.');
-              console.log('[AGENT] Enable with: gbrain config set mcp.publish_skills true');
+              const { directiveBlock } = await import('../core/agent-markers.ts');
+              console.log(directiveBlock({ ask: 'Publish approved SKILL.md prose to authorized remote MCP clients?', why: 'Recommended: lets remote MCP clients discover approved skills.', actor: 'user', next: 'ask_user', if_yes: 'gbrain config set mcp.publish_skills true' }, { showUser: 'Enable skill publishing over remote MCP with: gbrain config set mcp.publish_skills true', human: json ? isHumanStderr() : isHumanStdout() }).trimEnd());
             }
             if (enabled) {
               await engine.setConfig('mcp.publish_skills', 'true');
@@ -1139,7 +1136,7 @@ export async function runPostUpgrade(args: string[] = []): Promise<void> {
         try {
           const { postUpgradeRecoveryBanner } = await import('./doctor/upgrade-banner.ts');
           const [brain] = await engine.executeRaw<{ brain_id: string }>('SELECT brain_id FROM persistence_brain WHERE singleton=1').catch(() => []);
-          for (const line of await postUpgradeRecoveryBanner(engine, `host (${engine.kind}${brain ? `, id ${brain.brain_id}` : ''})`)) console.log(line);
+          for (const line of await postUpgradeRecoveryBanner(engine, `host (${engine.kind}${brain ? `, id ${brain.brain_id}` : ''})`, { human: json ? isHumanStderr() : isHumanStdout() })) console.log(line);
         } catch (be) {
           console.warn(`\nRecovery checks skipped: ${be instanceof Error ? be.message : String(be)}. Run \`gbrain doctor --remediation-plan\` to preview.`);
         }
@@ -1200,15 +1197,15 @@ export async function runPostUpgrade(args: string[] = []): Promise<void> {
 }
 
 /** The one-shot search-mode banner post-upgrade prints for a brain with no search.mode (stdout; stderr under --json). */
-async function printSearchModeBanner(): Promise<void> {
+async function printSearchModeBanner(json = false): Promise<void> {
   const { upgradeBannerLines } = await import('../core/search/mode-advice.ts');
-  for (const line of upgradeBannerLines()) console.log(line);
+  for (const line of upgradeBannerLines({ human: json ? isHumanStderr() : isHumanStdout() })) console.log(line);
 }
 
 interface PostUpgradeReport {
   status: 'ok' | 'failed';
   apply_migrations?: { exit_code: number };
-  schema?: 'up_to_date' | 'skipped';
+  schema?: 'up_to_date' | 'skipped' | 'skipped_thin_client';
   warnings: string[];
 }
 

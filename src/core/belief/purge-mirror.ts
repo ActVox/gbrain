@@ -36,6 +36,8 @@ import { pageChangeReasons } from '../facts/purge-reasons.ts';
 import { readFix } from '../ops/op-fix.ts';
 import { sweepRequestsForGroups, type IntentRedactionTarget } from '../persistence/intent-redaction.ts';
 import { declarePersistenceProtocol } from '../persistence/protocol.ts';
+import { clearRebuildableCache } from '../persistence/rebuildable-cache.ts';
+import { sweepPeopleStores } from '../people/purge.ts';
 
 export const PURGE_MIRROR_FILE = 'purge-events.jsonl';
 
@@ -172,8 +174,7 @@ async function replayOne(tx: BrainEngine, intent: PurgeMirrorIntent, ledger: boo
       [src, intent.scope === 'page' ? intent.slug : intent.facts[0]?.subject ?? '*', hash, intent.request]);
   }
   if (intent.content_hashes?.length) {
-    await tx.executeRaw(`INSERT INTO page_purges(source_id,content_hash,slug,request_id) SELECT $1,h,$3,$4::uuid FROM unnest($2::text[]) AS h
-      ON CONFLICT (source_id,content_hash) DO UPDATE SET slug=EXCLUDED.slug,request_id=EXCLUDED.request_id`, [src, intent.content_hashes, intent.slug, intent.request]);
+    await tx.replayPagePurges({ source_id: src, content_hashes: intent.content_hashes, slug: intent.slug, request: intent.request });
   }
   const fps = [...new Set([...intent.facts.map(f => f.fact_hash), ...intent.takes])];
   let claims: string[] = [];
@@ -215,6 +216,7 @@ async function replayOne(tx: BrainEngine, intent: PurgeMirrorIntent, ledger: boo
       for (const claim of claims) staged.push(await stagingsHoldingClaim(tx, src, claim));
       await tx.executeRaw('DELETE FROM takes WHERE id = ANY($1::bigint[])', [takes.map(t => Number(t.id))]);
       await tx.executeRaw('DELETE FROM facts WHERE id = ANY($1::bigint[])', [rows.map(r => Number(r.id))]);
+      await sweepPeopleStores(tx, src, { factIds: rows.map(r => Number(r.id)) });
       const bodies = await rewritePageBodies(tx, src, pages.map(p => ({ ...p, page_id: Number(p.page_id) })));
       const segmented = new Set(bodies.segmented), replaced = [...bodies.replaced];
       for (const claim of claims) {
@@ -230,8 +232,9 @@ async function replayOne(tx: BrainEngine, intent: PurgeMirrorIntent, ledger: boo
   const purgedHere = new Set(inputs.map(r => `${r.table}:${r.id}`));
   const walk = walkable && inputs.length ? await derivedRowsFrom(tx, inputs) : { rows: [], truncated: false };
   const derivedRows = walk.rows.filter(r => !purgedHere.has(`${r.table}:${r.id}`));
-  const targets = ledger ? await derivedBeliefTargets(tx, src, derivedRows) : [];
+  const targets = ledger && derivedRows.length ? await derivedBeliefTargets(tx, src, derivedRows, { allSources: true }) : [];
   await hideDerivedRows(tx, derivedRows, { sourceId: src, requestId: intent.request, reason: 'restore replay' });
+  if (derivedRows.length) await clearRebuildableCache(tx, 'query_cache');
   await removeRows();
   const outcome: ReplayOutcome = (claims.length || replayFault === 'always_complete') && walkable && !walk.truncated ? 'complete' : 'partial';
   if (!ledger) return outcome;

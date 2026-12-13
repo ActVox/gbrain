@@ -61,6 +61,9 @@ export interface CliHelpFlag {
   name: string;
   type: 'boolean' | 'string' | 'number' | 'enum';
   values?: readonly string[];
+  /** `number` only: when either bound is set, the value must be an integer within [min, max]. */
+  min?: number;
+  max?: number;
   desc: string;
   /** Effects the flag authorizes or triggers (e.g. `--yes` on paid work). */
   consent?: readonly Effect[];
@@ -155,9 +158,15 @@ export const CLI_COMMANDS: readonly CliCommandRecord[] = [  // Pre-connect: disp
   { name: 'errors', phase: 'pre-connect', thinClient: 'none', selfHelp: true, json: 'document', read_only: true, load: () => import('./commands/errors.ts') },
   // gbrain telemetry: opt-in usage telemetry controls; engine-free, and the detached `telemetry sync` child skips startup hooks.
   { name: 'telemetry', phase: 'pre-connect', thinClient: 'none', selfHelp: true, json: 'document', skipStartupHooks: true, load: () => import('./commands/telemetry.ts') },
+  // Standalone, engine-free MCP relay surface (surface: 'relay', POST /relay/mcp); never touches BrainEngine.
+  { name: 'relay', phase: 'pre-connect', thinClient: 'none', selfHelp: true, skipStartupHooks: true, jsonSubcommands: { status: 'document', canary: 'document', 'catalog-refresh': 'document', token: 'document', grant: 'document', session: 'document', worker: 'document', webhook: 'document', 'sync-decision': 'document', 'homework-push': 'document', 'digest-list': 'document' }, load: () => import('./commands/relay.ts') },
+  // GST-5756 (Wave 1B): standalone box-local usage/spend/prompt-cache ledger sidecar (~/.gbrain/usage.sqlite); engine-free.
+  { name: 'usage', phase: 'pre-connect', thinClient: 'none', selfHelp: true, json: 'document', skipStartupHooks: true, load: () => import('./commands/usage.ts') },
   { name: 'bundled-skill', phase: 'pre-connect', thinClient: 'none', selfHelp: true, json: 'document', read_only: true, skipStartupHooks: true, load: () => import('./commands/bundled-skill.ts') },
   // GBRA-377: `skills index|resolve` (routed by cli/command-route.ts); engine-free on every install shape.
   { name: 'skill-resolver', phase: 'pre-connect', thinClient: 'none', selfHelp: true, skipStartupHooks: true, load: () => import('./commands/skill-resolver.ts') },
+  // `skills check|draft|activate` and any other positional after `skills` (routed by cli/command-route.ts); engine-free.
+  { name: 'skills-loop', phase: 'pre-connect', thinClient: 'none', selfHelp: true, skipStartupHooks: true, load: () => import('./commands/skills-loop.ts') },
   { name: 'notices', phase: 'pre-connect', thinClient: 'none', selfHelp: true, load: () => import('./commands/notices.ts') },
   // selfHelp: `gbrain init --help` prints its own usage from runInit; route around the generic
   // one-line short-circuit (matches `connect`). Without this, `init` is in CLI_ONLY but not
@@ -411,6 +420,8 @@ export const CLI_COMMANDS: readonly CliCommandRecord[] = [  // Pre-connect: disp
   // CLI_ONLY: Open-loop engine CLI (engine-bound; trusted-local op dispatch).
   { name: 'waiting', phase: 'pre-connect-own-engine', thinClient: 'none', selfHelp: true, routes_source: true, load: () => import('./commands/waiting.ts') },
   { name: 'loops', phase: 'post-connect', thinClient: 'none', selfHelp: true, routes_source: true, load: () => import('./commands/loops.ts') },
+  // CLI_ONLY: #9820 opt-in Anthropic batch route (status, cancel, pickup, private-source grants); local owner only.
+  { name: 'batch', phase: 'pre-connect-own-engine', thinClient: 'refuse', selfHelp: true, load: () => import('./commands/batch.ts') },
   // CLI_ONLY: C3 claims check; trusted-local op dispatch of check_claims (a thin client calls the check_claims MCP tool).
   { name: 'claims', phase: 'post-connect', thinClient: 'refuse', selfHelp: true, routes_source: true, load: () => import('./commands/claims.ts') },
   // CLI_ONLY: C2 standing rules; trusted-local op dispatch of correct (a thin client calls the correct MCP tool) and the rules commands.
@@ -432,6 +443,9 @@ export const CLI_COMMANDS: readonly CliCommandRecord[] = [  // Pre-connect: disp
   // selfHelp: Apple Contacts writes through GBrain Helper (commands/apple-contacts.ts HELP), docs/guides/apple-contacts.md. Thin client:
   // refused, because the owner signing key and the helper route live on the brain host, never behind a remote brain.
   { name: 'apple-contacts', phase: 'post-connect', thinClient: 'refuse', selfHelp: true, load: () => import('./commands/apple-contacts.ts') },
+  // selfHelp: published-works catalog CLI (commands/works.ts WORKS_HELP), docs/guides/published-works.md.
+  // Thin client: refused on registration/sync/management; remote agents read published works via search and get_page.
+  { name: 'works', phase: 'post-connect', thinClient: 'refuse', selfHelp: true, load: () => import('./commands/works.ts') },
   // selfHelp: Wakeshift report-back switch (commands/wakeshift.ts HELP), docs/guides/wakeshift.md. Thin client: only
   // `watch` routes (watch_job / watch_write_request / watch_cron over MCP); the rest writes the host file plane and key.
   { name: 'wakeshift', phase: 'post-connect', thinClient: 'route-then-refuse', selfHelp: true, load: () => import('./commands/wakeshift.ts') },
@@ -452,6 +466,7 @@ export const CLI_COMMANDS: readonly CliCommandRecord[] = [  // Pre-connect: disp
   // CLI_ONLY: guest notes (GBRA-504): sets up a database-only guest source; trusted local CLI only. selfHelp: a router
   // (init, promote, grant-owner-clients); its usage prints before any engine is opened.
   { name: 'guests', phase: 'post-connect', thinClient: 'refuse', selfHelp: true, load: () => import('./commands/guests.ts') },
+  { name: 'people', phase: 'post-connect', thinClient: 'refuse', selfHelp: true, load: () => import('./commands/people.ts') },
   { name: 'trust', phase: 'post-connect', thinClient: 'refuse', selfHelp: true, json: 'document', skipStartupHooks: true, startup: 'observational', load: () => import('./commands/trust.ts') },
   // selfHelp: v0.43 (#2095): watch ships WATCH_HELP (flags + the stdin-turn protocol).
   // thin client: v0.43 (#2095): watch streams against a LOCAL engine; thin clients get the

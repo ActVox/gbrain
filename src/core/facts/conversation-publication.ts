@@ -57,6 +57,7 @@ import type { PreparedMutation } from '../persistence/coordinator.ts';
 import type { WriteRequest } from '../persistence/model.ts';
 import type { FrozenExtractedFact } from '../persistence/facts-maintenance.ts';
 import type { FactEmbeddingSignature } from './extract.ts';
+import { cronExcludedPageSql } from './conversation-noise-policy.ts';
 import { ALL_FACT_KINDS } from '../engine.ts';
 import { isTerminal } from '../persistence/model.ts';
 import { opError, OperationError } from '../ops/contract.ts';
@@ -78,7 +79,9 @@ import { AUDIT_ROW_SOURCES, CONVERSATION_EXTRACTOR_VERSION, CONVERSATION_FACTS_S
 import { ALLOWED_TYPES, pageTypesForAllowed, type AllowedType } from './conversation-types.ts';
 import { withWriteTrust } from '../persistence/context.ts';
 import { conversationDerivation } from '../persistence/derived-facts.ts';
-import { inheritRelinkedEntities } from './conversation-relink-carry.ts';
+import { inheritRelinkedEntities, type RelinkCarryActiveScope } from './conversation-relink-carry.ts';
+import { ownerOf, sourceIdentity } from './conversation-owner-guard.ts';
+import { recordOwnerEntityChoice } from '../identity/owner-entity-record.ts';
 import { recordReextractMemo } from './conversation-memo.ts';
 import { tightenToStoredPage } from './visibility.ts';
 import { recordTaintEdges } from '../trust/taint.ts';
@@ -128,8 +131,9 @@ const OUTCOME_SOURCES = new Set([TERMINAL_AUDIT_SOURCE, NON_EXTRACTABLE_AUDIT_SO
 
 export type ConversationFactRow = NewFact & { row_num: number; source_markdown_slug: string };
 /**
- * What a run saw of a page (#7013): every segment in scope (`full`), only the segments after `--since` (`window`),
- * or fewer segments than in scope (`partial`: a `--segment-limit` cut, a page that changed during the run).
+ * What a run saw of a page (#7013): every segment in scope (`full`), only the segments after `--since` (`window`, also
+ * when `--segment-limit` stops it early, #9956), or fewer segments than in scope (`partial`: a `--segment-limit` cut
+ * from the page's first segment, a page that changed during the run).
  */
 export type ConversationScope = 'full' | 'window' | 'partial';
 const SCOPES: ReadonlySet<string> = new Set<ConversationScope>(['full', 'window', 'partial']);
@@ -339,15 +343,17 @@ export async function assertConversationAdmissionHeadroom(engine: BrainEngine, a
  * fact pages, BATCH_CAPS.factPages per request.
  */
 async function plannedAdmissions(engine: BrainEngine, sourceId: string,
-  opts: { slugs?: string[]; slug?: string; limit?: number; force?: boolean; types?: readonly AllowedType[] }): Promise<number> {
+  opts: { slugs?: string[]; slug?: string; limit?: number; force?: boolean; types?: readonly AllowedType[]; excludeCron?: boolean; allowedCronJobs?: readonly string[] }): Promise<number> {
   const requests = (pages: number) => Math.max(1, Math.ceil(pages / batchCaps.factPages));
   if (opts.slugs) return requests(opts.slugs.length);
   if (opts.slug) return 1;
+  const allowJobs = opts.allowedCronJobs ? [...opts.allowedCronJobs] : [];
   const [row] = await engine.executeRaw<{ n: number | string }>(`SELECT count(*)::int AS n FROM pages p
     WHERE p.source_id=$1 AND p.deleted_at IS NULL AND p.type=ANY($2::text[])
+      AND ${cronExcludedPageSql('p', '$6', '$7')}
       AND ($3::boolean OR NOT EXISTS (SELECT 1 FROM facts f WHERE f.source_id=p.source_id AND f.source_markdown_slug=p.slug
         AND f.source LIKE '${CONVERSATION_FACTS_SOURCE_PREFIX}%' AND f.source IN ($4,$5) AND f.expired_at IS NULL))`,
-  [sourceId, pageTypesForAllowed(opts.types ?? ALLOWED_TYPES), opts.force === true, TERMINAL_AUDIT_SOURCE, NON_EXTRACTABLE_AUDIT_SOURCE]);
+  [sourceId, pageTypesForAllowed(opts.types ?? ALLOWED_TYPES), opts.force === true, TERMINAL_AUDIT_SOURCE, NON_EXTRACTABLE_AUDIT_SOURCE, opts.excludeCron === true, allowJobs]);
   const backlog = Number(row?.n ?? 0);
   return requests(opts.limit ? Math.min(opts.limit, backlog) : backlog);
 }
@@ -481,9 +487,7 @@ async function moveSourceWindows(tx: BrainEngine, sourceId: string, slug: string
   const sources = new Set(moves.map(m => m.from));
   const displaced = moves.map(m => sourceWindowKey(m.to)).filter(key => !sources.has(key));
   const cleared = displaced.length ? await clearConversationFacts(tx, sourceId, slug, { keys: displaced, keep: false, unanchored: false }) : 0;
-  await tx.executeRaw(`UPDATE facts f SET source_window = r.w FROM jsonb_to_recordset($3::text::jsonb) AS r(k text, w jsonb)
-    WHERE f.source_id = $1 AND f.source_markdown_slug = $2 AND f.source LIKE '${CONVERSATION_FACTS_SOURCE_PREFIX}%' AND ${WINDOW_KEY_SQL} = r.k`,
-  [sourceId, slug, JSON.stringify(moves.map(m => ({ k: m.from, w: m.to })))]);
+  await tx.moveConversationSourceWindows(sourceId, slug, moves);
   return cleared;
 }
 
@@ -491,8 +495,7 @@ async function moveSourceWindows(tx: BrainEngine, sourceId: string, slug: string
 async function stampSourceWindows(tx: BrainEngine, ids: readonly number[], windows: ReadonlyArray<SourceWindow | null>): Promise<void> {
   const pairs = ids.flatMap((id, i) => windows[i] ? [{ id, w: windows[i] }] : []);
   for (let i = 0; i < pairs.length; i += STAMP_BATCH_ROWS) {
-    await tx.executeRaw(`UPDATE facts f SET source_window = r.w FROM jsonb_to_recordset($1::text::jsonb) AS r(id bigint, w jsonb) WHERE f.id = r.id`,
-      [JSON.stringify(pairs.slice(i, i + STAMP_BATCH_ROWS))]);
+    await tx.stampConversationSourceWindows(pairs.slice(i, i + STAMP_BATCH_ROWS));
   }
 }
 
@@ -504,8 +507,9 @@ async function stampSourceWindows(tx: BrainEngine, ids: readonly number[], windo
  * rejected by the gate) retires the prior batch (`replaceConversationFacts`),
  * or any replacement of a page with no active extractor facts. Otherwise the
  * prior facts stay: the outcome replaces the page's prior outcome rows, so
- * the page is not paid for again, a `window` run's facts are added beside
- * the prior ones, and a partial run's facts are not published over them.
+ * the page is not paid for again, a `window` run's facts (a `--since` start,
+ * stopped early by `--segment-limit` or not) are added beside the prior ones,
+ * and a partial run's facts are not published over them.
  * #7043: a fact an active row of the source already states is not stored
  * again (the capture lane's fingerprint, entity and visibility rule with no
  * time bound); the page's own rows a replacement clears do not count. A slot
@@ -514,6 +518,31 @@ async function stampSourceWindows(tx: BrainEngine, ids: readonly number[], windo
  */
 export async function publishConversationFacts(tx: BrainEngine, sourceId: string, slug: string, rows: UnnumberedFact[],
   opts: { scope: ConversationScope; requestId?: string; segments?: ConversationSegmentsPublication }): Promise<{ deleted: number; facts_inserted: number; duplicates_skipped: number; purged_skipped: number }> {
+  // GST-5200: resolve carried free relinks/promotes ONCE under the page lock BEFORE write-gate and capture dedup,
+  // scoped strictly to rows being retired so an append never copies an active relink from another window and the
+  // exact entity resolved here is what gets inserted (no second contradictory pass inside insertConversationFacts).
+  const segments = opts.segments;
+  const activeScope: RelinkCarryActiveScope = segments
+    ? (() => {
+        const moveSources = new Set(segments.moves.map(m => m.from));
+        const replaceSet = new Set(segments.replace);
+        const displaced = segments.moves.map(m => sourceWindowKey(m.to)).filter(k => !moveSources.has(k));
+        const movedToReplaced = segments.moves.filter(m => replaceSet.has(sourceWindowKey(m.to))).map(m => m.from);
+        const replace = [...new Set([...displaced, ...segments.replace.filter(k => !moveSources.has(k)), ...movedToReplaced])];
+        let live: string[] | null = null;
+        if (segments.live) {
+          const liveSet = new Set(segments.live);
+          const keptMoveSources = segments.moves
+            .filter(m => liveSet.has(sourceWindowKey(m.to)) && !replaceSet.has(sourceWindowKey(m.to)))
+            .map(m => m.from);
+          live = [...new Set([...segments.live.filter(k => !moveSources.has(k)), ...keptMoveSources])];
+        }
+        return { kind: 'windows', replace, live };
+      })()
+    : opts.scope === 'full'
+      ? { kind: 'all' }
+      : { kind: 'none' };
+  rows = await inheritRelinkedEntities(tx, sourceId, slug, rows, { activeScope });
   const derivation = await conversationDerivation(tx, sourceId, slug);
   const cfg = await derivedGateConfig(tx);
   const gated = rows.map((row, index) => ({ row, index, decision: OUTCOME_SOURCES.has(row.source) ? null : decideFactWrite(row,
@@ -522,7 +551,6 @@ export async function publishConversationFacts(tx: BrainEngine, sourceId: string
   const kept = gated.filter(({ decision }) => decision?.action !== 'hold' && decision?.action !== 'reject');
   const [active] = await tx.executeRaw<{ n: number }>(`SELECT count(*)::int AS n FROM facts f WHERE f.source_id=$1 AND f.source_markdown_slug=$2
     AND f.source LIKE '${CONVERSATION_FACTS_SOURCE_PREFIX}%' AND f.expired_at IS NULL AND NOT (f.source = ANY($3::text[]))`, [sourceId, slug, [...AUDIT_ROW_SOURCES]]);
-  const segments = opts.segments;
   const retire = !segments && (!Number(active?.n ?? 0) || (opts.scope === 'full' && kept.length === rows.length && kept.some(({ row }) => !OUTCOME_SOURCES.has(row.source))));
   // A segmented page's windowed publication clears or keeps its own rows window by window, so the page's own rows never count as duplicates.
   const scope = { engine: tx, sourceId, lane: CONVERSATION_FACTS_SOURCE_PREFIX, sessionId: null, anchor: null, ...(retire || segments ? { replacingPage: slug } : {}) };
@@ -539,24 +567,23 @@ export async function publishConversationFacts(tx: BrainEngine, sourceId: string
     else duplicates++;
   }
   const { deleted, ids, purged } = await withWriteTrust(tx, derivation.trust, async () => {
-    if (retire) return replaceConversationFacts(tx, sourceId, slug, published.map(({ row }) => row));
+    if (retire) return replaceConversationFacts(tx, sourceId, slug, published.map(({ row }) => row), { skipRelinkCarry: true });
     let retiredWindows = 0;
     if (segments) {
       retiredWindows += await moveSourceWindows(tx, sourceId, slug, segments.moves);
       if (segments.replace.length) retiredWindows += await clearConversationFacts(tx, sourceId, slug, { keys: segments.replace, keep: false, unanchored: false });
       if (segments.live) retiredWindows += await clearConversationFacts(tx, sourceId, slug, { keys: segments.live, keep: true, unanchored: true });
     }
-    const outcomes = published.some(({ row }) => OUTCOME_SOURCES.has(row.source)) ? await tx.executeRaw<{ id: number }>(`DELETE FROM facts
-      WHERE source_id=$1 AND source_markdown_slug=$2 AND source = ANY($3::text[]) RETURNING id`, [sourceId, slug, [...AUDIT_ROW_SOURCES]]) : [];
-    return { deleted: retiredWindows + outcomes.length, ...await insertConversationFacts(tx, sourceId, slug, published.map(({ row }) => row)) };
+    const outcomes = published.some(({ row }) => OUTCOME_SOURCES.has(row.source))
+      ? await tx.deleteConversationOutcomeRows(sourceId, slug) : [];
+    return { deleted: retiredWindows + outcomes.length, ...await insertConversationFacts(tx, sourceId, slug, published.map(({ row }) => row), { skipRelinkCarry: true }) };
   });
   const stored = published.filter((_, i) => !purged.has(i));
-  // #10443: a claim this run narrows to private (stored, or skipped as a duplicate) narrows the page's expired copies of
-  // it too, matched by claim fingerprint, so history never shows it wider.
+  // #10443 + GST-5464: a claim this run narrows to private (stored, or skipped as a duplicate) narrows ALL copies
+  // of it on this page (both expired history and any active world copy retained by a window/mixed-noise publication),
+  // matched by claim fingerprint, so an unrelated heartbeat window can never leave a private claim publicly visible.
   const narrowed = kept.flatMap(({ row }) => row.visibility === 'private' && !OUTCOME_SOURCES.has(row.source) ? [row.fact] : []);
-  if (narrowed.length) await tx.executeRaw(`UPDATE facts SET visibility='private' WHERE source_id=$1 AND source_markdown_slug=$2
-    AND source LIKE '${CONVERSATION_FACTS_SOURCE_PREFIX}%' AND expired_at IS NOT NULL AND visibility <> 'private'
-    AND gbrain_fact_fingerprint(fact) IN (SELECT gbrain_fact_fingerprint(n) FROM unnest($3::text[]) AS n)`, [sourceId, slug, narrowed]);
+  if (narrowed.length) await tx.narrowConversationExpiredCopies(sourceId, slug, narrowed);
   if (segments) await stampSourceWindows(tx, ids, stored.map(({ index }) => segments.windows[index] ?? null));
   for (const [i, id] of ids.entries()) {
     await recordTaintEdges(tx, { table: 'facts', id, sourceId }, derivation.inputs);
@@ -574,9 +601,9 @@ export async function publishConversationFacts(tx: BrainEngine, sourceId: string
  * the prior batch may be retired.
  */
 export async function replaceConversationFacts(tx: BrainEngine, sourceId: string, slug: string,
-  rows: UnnumberedFact[]): Promise<{ deleted: number; inserted: number; ids: number[]; purged: Set<number> }> {
+  rows: UnnumberedFact[], opts?: { skipRelinkCarry?: boolean }): Promise<{ deleted: number; inserted: number; ids: number[]; purged: Set<number> }> {
   const deleted = await clearConversationFacts(tx, sourceId, slug);
-  return { deleted, ...await insertConversationFacts(tx, sourceId, slug, rows) };
+  return { deleted, ...await insertConversationFacts(tx, sourceId, slug, rows, opts) };
 }
 
 /**
@@ -586,9 +613,9 @@ export async function replaceConversationFacts(tx: BrainEngine, sourceId: string
  * would otherwise refuse the whole statement.
  * #7778: never the page outcome row, which no tombstone applies to (the guard exempts it too).
  */
-async function insertConversationFacts(tx: BrainEngine, sourceId: string, slug: string, rows: UnnumberedFact[]): Promise<{ inserted: number; ids: number[]; purged: Set<number> }> {
+async function insertConversationFacts(tx: BrainEngine, sourceId: string, slug: string, rows: UnnumberedFact[], opts?: { skipRelinkCarry?: boolean }): Promise<{ inserted: number; ids: number[]; purged: Set<number> }> {
   if (!rows.length) return { inserted: 0, ids: [], purged: new Set() };
-  rows = await inheritRelinkedEntities(tx, sourceId, slug, rows);
+  if (!opts?.skipRelinkCarry) rows = await inheritRelinkedEntities(tx, sourceId, slug, rows);
   const matches = await tx.executeRaw<{ ord: number | string }>(`SELECT n.ord FROM unnest($2::text[], $3::text[], $4::text[], $5::text[]) WITH ORDINALITY AS n(fact, visibility, entity_slug, source, ord)
     WHERE NOT ${outcomeMarkerSql('n')} AND EXISTS (SELECT 1 FROM fact_purges p WHERE p.source_id=$1 AND p.visibility=n.visibility
       AND (p.subject IN ('*', n.entity_slug) OR ${unbackedEntitySql('n', '$1')}) AND p.fact_hash=gbrain_fact_fingerprint(n.fact))`,
@@ -603,6 +630,13 @@ async function insertConversationFacts(tx: BrainEngine, sourceId: string, slug: 
   if (inserted !== rows.length) {
     throw opError('storage_error', 'A conversation fact insert was lost; the page\'s prior facts were kept.',
       `Only ${inserted} of ${rows.length} fact rows of ${slug} in source ${sourceId} were inserted, so the replacement rolled back. Run the extraction for the page again; report this if it repeats.`);
+  }
+  const subjects = rows.filter(row => row.entity_slug && !row.expired_at && (!row.valid_until || row.valid_until > new Date()) &&
+    !(AUDIT_ROW_SOURCES as readonly string[]).includes(row.source)).map(row => row.entity_slug);
+  if (subjects.length) {
+    const identity = await sourceIdentity(tx, sourceId);
+    const owner = ownerOf(identity, sourceId);
+    if (!identity.degraded && subjects.includes(owner.entity)) await recordOwnerEntityChoice(tx, sourceId, identity, owner.entity);
   }
   return { inserted, ids, purged };
 }
@@ -667,18 +701,7 @@ export async function countConversationFactsOutside(db: BrainEngine, sourceId: s
  */
 export async function clearConversationFacts(db: BrainEngine, sourceId: string, slug: string,
   windows?: { keys: readonly string[]; keep: boolean; unanchored: boolean }): Promise<number> {
-  const page = `f.source_id=$1 AND f.source_markdown_slug=$2 AND f.source LIKE '${CONVERSATION_FACTS_SOURCE_PREFIX}%'` + (windows
-    ? ` AND NOT (f.source = ANY($3::text[])) AND (CASE WHEN f.source_window IS NULL THEN $4::boolean ELSE (${WINDOW_KEY_SQL} = ANY($5::text[])) <> $6::boolean END)` : '');
-  const params = windows ? [sourceId, slug, [...AUDIT_ROW_SOURCES], windows.unanchored, [...windows.keys], windows.keep] : [sourceId, slug, [...AUDIT_ROW_SOURCES]];
-  // GBRA-574 B2: a row kept expired gives up its slot, so the replacement can hold the same slot key.
-  const unslot = 'dimension=NULL, value=NULL, value_hash=NULL, dim_status=NULL';
-  await db.executeRaw(`UPDATE facts f SET ${unslot} WHERE ${page} AND NOT (f.source = ANY($3::text[])) AND f.expired_at IS NOT NULL AND f.dimension IS NOT NULL`, params);
-  const [audit] = windows ? [] : await db.executeRaw<{ count: string }>(`WITH del AS (DELETE FROM facts f WHERE ${page} AND f.source = ANY($3::text[]) RETURNING 1)
-    SELECT COUNT(*)::text AS count FROM del`, params);
-  const [expired] = await db.executeRaw<{ count: string }>(`WITH up AS (UPDATE facts f SET expired_at=now(), ${unslot}
-    WHERE ${page} AND f.expired_at IS NULL AND NOT (f.source = ANY($3::text[])) RETURNING 1)
-    SELECT COUNT(*)::text AS count FROM up`, params);
-  return Number(audit?.count ?? 0) + Number(expired?.count ?? 0);
+  return db.clearConversationPageFacts(sourceId, slug, windows);
 }
 
 
@@ -699,11 +722,11 @@ async function applyEntry(tx: BrainEngine, row: WriteRequest, entry: Conversatio
   if (page.knowledge_revision !== entry.expected_revision || token !== entry.version_token) return { ...base, status: 'skipped', reason: 'revision_conflict' };
   const problem = entryProblem(entry);
   if (problem) {
-    const [top] = await tx.executeRaw<{ n: number | string | null }>('SELECT max(row_num) AS n FROM facts WHERE source_id=$1 AND source_markdown_slug=$2', [row.source_id, entry.slug]);
+    const top = await tx.maxConversationRowNum(row.source_id, entry.slug);
     const blocked: ConversationFactRow = { fact: 'EXTRACTION_NOT_APPLICABLE', kind: 'fact', entity_slug: null, source: NON_EXTRACTABLE_AUDIT_SOURCE,
       source_session: `${NON_EXTRACTABLE_AUDIT_SOURCE}:${entry.slug}:${token}`, confidence: 1.0, notability: 'low',
       context: stampExtractorVersion(`scanned, not extractable: blocked: ${problem} (request ${row.request_id})`),
-      row_num: top?.n == null ? 0 : Number(top.n) + 1, source_markdown_slug: entry.slug };
+      row_num: top == null ? 0 : Number(top) + 1, source_markdown_slug: entry.slug };
     const { inserted } = await tx.insertFacts([blocked], { source_id: row.source_id }); // gbrain-allow-direct-insert: the durable blocked outcome of a conversation page whose frozen rows failed validation, inside its receipted batch publication
     if (inserted !== 1) throw opError('storage_error', 'A blocked conversation outcome was not written; the batch rolled back.',
       `Request ${row.request_id} could not record that ${entry.slug} in source ${row.source_id} is blocked, so none of its pages changed. Run the extraction again; report this if it repeats.`,
@@ -813,13 +836,13 @@ const log = (line: string) => process.stderr.write(`[extract-conversation-facts]
  * nothing, so a source whose owner is on another host is not reported failed.
  */
 export async function managedConversationPublisher(engine: BrainEngine, sourceId: string,
-  opts: { dryRun?: boolean; slugs?: string[]; slug?: string; limit?: number; force?: boolean; types?: readonly AllowedType[] }): Promise<ManagedConversationPublisher | null> {
+  opts: { dryRun?: boolean; slugs?: string[]; slug?: string; limit?: number; force?: boolean; types?: readonly AllowedType[]; deadlineAtMs?: number; noEmbed?: boolean; excludeCron?: boolean; allowedCronJobs?: readonly string[] }): Promise<ManagedConversationPublisher | null> {
   if (!await maintenanceCallerPreflight(engine, sourceId) || opts.dryRun) return null;
   const config = loadConfig() ?? { engine: engine.kind };
   const prepare = async (): Promise<ManagedPublisherRun> => {
-    const authority = (await maintenancePreflight(engine, sourceId))!;
+    const authority = (await maintenancePreflight(engine, sourceId, undefined, { deadlineAtMs: opts.deadlineAtMs }))!;
     await assertConversationAdmissionHeadroom(engine, authority, await plannedAdmissions(engine, sourceId, opts));
-    return { authority, embedding: await resolveManagedFactsEmbedding(engine, config), index: await loadGenerationIndex(engine, authority) };
+    return { authority, embedding: opts.noEmbed ? null : await resolveManagedFactsEmbedding(engine, config), index: await loadGenerationIndex(engine, authority) };
   };
   return { engine, config, prepare, run: null, settled: new Map(), batch: [], bytes: 0 };
 }

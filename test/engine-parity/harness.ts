@@ -27,7 +27,11 @@
  * string literals.
  */
 import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { randomUUID } from 'node:crypto';
 import type { BrainEngine } from '../../src/core/engine.ts';
+import type { RustEngine } from '../../src/core/rust-engine.ts';
+import type { BeliefEventInsertRow } from '../../src/core/engine-sql/belief-ledger.ts';
+import { COVERAGE_KEY } from '../../src/core/belief/keys.ts';
 import { PostgresEngine } from '../../src/core/postgres-engine.ts';
 import { enableBeliefLedger } from '../../src/core/belief/coverage.ts';
 import type { EngineConfig } from '../../src/core/types.ts';
@@ -38,7 +42,7 @@ import { disposePersistenceConsumer } from '../../src/core/persistence/service.t
 import type { TestBackend } from '../helpers/test-backends.ts';
 import { armHas, isCapabilityRefusal, missingCapability, type EngineCapability } from './arm-capabilities.ts';
 import {
-  archiveRustSource, createRustSource, newRustBrain, openRustBrain, DIVERGENCE_NORMALIZERS, readDivergences, removeBrainDir, rustArmRequested, rustMemberCapability, rustRefusal, type DivergenceRow,
+  archiveRustSource, createRustSource, newRustBrain, openRustBrain, refreshRustPageOrigin, DIVERGENCE_NORMALIZERS, readDivergences, removeBrainDir, rustArmRequested, rustMemberCapability, rustRefusal, type DivergenceRow,
 } from './rust-arm.ts';
 
 /** The backends a parity arm can run on: the SQL ones every suite selects, and the opt-in Rust engine. */
@@ -90,6 +94,7 @@ function assertNever(value: never): never {
 /** The Rust arm: a new brain directory per case (reset), removed when the arm closes. */
 async function openRustArm(): Promise<ParityArm> {
   const opened = await openRustBrain();
+  await opened.engine.initSchema();
   const dirs = [opened.dir];
   const arm: ParityArm = {
     backend: 'rust',
@@ -112,6 +117,8 @@ async function resetRustArm(arm: ParityArm): Promise<void> {
   await arm.engine.disconnect();
   removeBrainDir(previous.databasePath);
   arm.engine = (await openRustBrain()).engine as unknown as BrainEngine;
+  // Match the initialized SQL arms; fresh-database cases use unconnectedEngine instead.
+  await arm.engine.initSchema();
   // The brain directories of every reset are removed here; the arm's own list only holds what `unconnected` made.
 }
 
@@ -156,6 +163,8 @@ async function resetPostgres(engine: BrainEngine): Promise<void> {
   await engine.executeRaw(
     `UPDATE persistence_brain SET brain_id = gen_random_uuid(), enabled = false, activated_at = NULL WHERE singleton = 1`,
   );
+  // Match resetPgliteState: row deletion does not clear the sticky owner-only catalog marker.
+  await engine.executeRaw('COMMENT ON TABLE owner_only_marks IS NULL');
   await engine.executeRaw(
     `INSERT INTO sources (id, name, config) VALUES ('default', 'default', '{"federated": true}'::jsonb) ON CONFLICT (id) DO NOTHING`,
   );
@@ -200,6 +209,25 @@ export async function createSource(engine: BrainEngine, backend: ParityBackend, 
   }
 }
 
+/**
+ * Fixture: set a page's `updated_at` to an exact microsecond time (`iso`), for cases that need two pages written in the
+ * same millisecond. BrainEngine has no write that takes a page time, so the SQL arms set it with harness-only SQL. The
+ * Rust store has no such write either: its arm keeps the microsecond time of each write, so a case writes the pages in
+ * the order its stamps put them, and the Rust order matches.
+ */
+export async function stampUpdatedAt(engine: BrainEngine, backend: ParityBackend, sourceId: string, slug: string, iso: string): Promise<void> {
+  switch (backend) {
+    case 'rust':
+      return;
+    case 'pglite':
+    case 'postgres':
+      await engine.executeRaw('UPDATE pages SET updated_at = $3::text::timestamptz WHERE source_id = $1 AND slug = $2', [sourceId, slug, iso]);
+      return;
+    default:
+      return assertNever(backend);
+  }
+}
+
 /** Fixture: archive a source (BrainEngine has no typed "archive source"). Harness-only SQL, as in `createSource`. */
 export async function archiveSource(engine: BrainEngine, backend: ParityBackend, id: string): Promise<void> {
   switch (backend) {
@@ -216,13 +244,42 @@ export async function archiveSource(engine: BrainEngine, backend: ParityBackend,
 }
 
 /**
+ * Fixture: record a live page's file origin, as an importer does. The SQL arms use the typed `refreshPageOrigin`; the Rust
+ * engine does not serve that member yet, so its arm writes the same record through the store.
+ */
+export async function setPageOrigin(engine: BrainEngine, backend: ParityBackend, slug: string, refresh: { sourceId: string; sourcePath: string; sourceUri?: string | null }): Promise<void> {
+  if (backend === 'rust') return refreshRustPageOrigin(engine, slug, refresh);
+  await engine.refreshPageOrigin(slug, refresh);
+}
+
+/**
  * Fixture: start belief-ledger coverage on a source, so its ledger probe reports a coverage event. The ledger has no
  * typed enable method; this runs the production enable path behind the backend switch, as `createSource` does.
  */
 export async function enableBeliefCoverage(engine: BrainEngine, backend: ParityBackend, sourceId: string): Promise<void> {
   switch (backend) {
-    case 'rust':
-      throw new Error('enableBeliefCoverage: the Rust store has no belief ledger; a case reaching this fixture on the Rust arm must stop on a typed refusal first');
+    case 'rust': {
+      // This fixture's caller creates an empty source: no page/subject baseline is needed. Insert the same start and
+      // completion states as the SQL enable path; observation still calls RustEngine.readLedgerSource, not the store.
+      const { brain } = (engine as unknown as RustEngine).openStore('readLedgerSource');
+      const source = await brain.readLedgerSource(sourceId);
+      if (!source) throw new Error(`source not found: ${sourceId}`);
+      expect(await engine.listPages({ sourceId, limit: 1 })).toEqual([]);
+      const run = randomUUID();
+      const mode = await brain.writerReleaseRows({ kind: 'brain_mode' });
+      const rows: BeliefEventInsertRow[] = ['coverage.started', 'coverage.complete'].map((event_type, ord) => ({
+        event_key: randomUUID().replaceAll('-', ''), source_id: sourceId, source_incarnation: source.incarnation,
+        page_lifetime: null, slug: '', subject_kind: 'coverage', subject_key: COVERAGE_KEY, event_type,
+        origin: 'live', trust_tier: 'unknown', writer_tier: null, tier_basis: 'unknown', visibility: 'world',
+        publication_id: randomUUID(), ord, source_time: null, valid_from: null, valid_until: null,
+        value: null, value_hash: null, prior_hash: null, state_hash: '',
+        cause: JSON.stringify({ op: event_type, run, ...(ord ? { certified: mode.enabled, pages: 0 } : {}) }),
+        claim_fp: null, purged: false, redacted_fields: null,
+      }));
+      expect(await brain.insertBeliefEvents(rows)).toBe(2);
+      await brain.markBeliefCommits(rows.map(row => row.publication_id));
+      return;
+    }
     case 'pglite':
     case 'postgres':
       await enableBeliefLedger(engine, sourceId);
@@ -284,6 +341,8 @@ export interface ParitySuite {
   parityTest<T>(name: string, opts: ParityCaseOpts, scenario: ParityScenario<T>): void;
   /** The open arms (valid inside tests). */
   arms(): readonly ParityArm[];
+  /** The backends this file registered arms for (fixed at registration; valid in a file's own afterAll). */
+  selected(): readonly ParityBackend[];
 }
 
 /**
@@ -300,6 +359,10 @@ export function parityArms(backends: readonly TestBackend[]): ParitySuite {
   const selected: ParityBackend[] = [...backends, ...(rustArmRequested() ? ['rust' as const] : [])];
   const testFile = callerTestFile(new Error().stack);
   const tally: RustTally = { compared: 0, refused: 0, diverged: 0 };
+  const sqlTally = {
+    pglite: { served: 0, refused: 0, skipped: 0 },
+    postgres: { served: 0, refused: 0, skipped: 0 },
+  };
   beforeAll(async () => {
     const opened: ParityArm[] = [];
     try {
@@ -314,6 +377,11 @@ export function parityArms(backends: readonly TestBackend[]): ParitySuite {
     const closing = arms;
     arms = [];
     for (const arm of closing) await arm.close();
+    for (const backend of ['pglite', 'postgres'] as const) {
+      if (!closing.some(arm => arm.backend === backend)) continue;
+      const counts = sqlTally[backend];
+      console.log(`[${backend} arm] ${testFile}: ${counts.served} served, ${counts.refused} typed refusals, ${counts.skipped} capability exclusions`);
+    }
     if (closing.some((arm) => arm.backend === 'rust')) {
       console.log(`[rust arm] ${testFile}: ${tally.compared} equal to PGLite, ${tally.refused} stopped on a typed refusal, ${tally.diverged} expected divergences`);
     }
@@ -336,7 +404,10 @@ export function parityArms(backends: readonly TestBackend[]): ParitySuite {
           },
         };
         const runs = armHas(arm.backend, opts.requires);
-        if (!runs && missingCapability(opts.requires!).kind === 'n/a') continue;
+        if (!runs && missingCapability(opts.requires!).kind === 'n/a') {
+          if (arm.backend !== 'rust') sqlTally[arm.backend].skipped++;
+          continue;
+        }
         if (arm.backend === 'rust') {
           const divergence = readDivergences().find((row) => row.file === testFile && row.name === name);
           try {
@@ -354,6 +425,7 @@ export function parityArms(backends: readonly TestBackend[]): ParitySuite {
             const refusal = await scenario(recordingEngine(arm.engine, calls), arm.backend, ctx).then(() => null, (e: unknown) => e);
             expect({ backend: arm.backend, refused: isCapabilityRefusal(refusal, opts.requires!) })
               .toEqual({ backend: arm.backend, refused: true });
+            sqlTally[arm.backend].refused++;
             continue;
           }
           value = await scenario(recordingEngine(arm.engine, calls), arm.backend, ctx);
@@ -367,6 +439,7 @@ export function parityArms(backends: readonly TestBackend[]): ParitySuite {
         const missing = opts.methods.filter((m) => !calls.has(m));
         expect({ backend: arm.backend, declaredButNotCalled: missing }).toEqual({ backend: arm.backend, declaredButNotCalled: [] });
         results.push({ backend: arm.backend, value });
+        sqlTally[arm.backend].served++;
       }
       const [first, ...rest] = results;
       for (const other of rest) {
@@ -375,7 +448,7 @@ export function parityArms(backends: readonly TestBackend[]): ParitySuite {
     }, opts.timeout ?? 60_000);
   }
 
-  return { parityTest, arms: () => arms };
+  return { parityTest, arms: () => arms, selected: () => selected };
 }
 
 /** `test/engine-parity/x.test.ts`, the parity file that called `parityArms` (read off the stack), as a divergence row names it. */

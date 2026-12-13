@@ -13,6 +13,13 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import type { BrainEngine } from '../../src/core/engine.ts';
 import { PostgresEngine } from '../../src/core/postgres-engine.ts';
 import { probeProjectionReadiness, type ProjectionReadinessScope } from '../../src/core/search/projection-readiness.ts';
+import { countPendingProjections, type CoverageRelevance } from '../../src/core/search/retrieval-coverage.ts';
+import {
+  countPendingProjectionPages,
+  readProjectionReadiness,
+  readProjectionReadinessGeneration,
+} from '../../src/core/engine-sql/retrieval-coverage.ts';
+import type { EngineRawRead } from '../../src/core/engine-sql/cli-reads-ops.ts';
 import { ACTIVATION_SERVED_REVISION } from '../../src/core/search/safe-chunks.ts';
 import { isolatedPersistencePostgres } from '../helpers/persistence-postgres.ts';
 import { withEnv } from '../helpers/with-env.ts';
@@ -39,12 +46,23 @@ describePostgres('projection readiness probe plan on Postgres (GBRA-156)', () =>
 
   afterAll(async () => { await close?.(); });
 
+  // The probe's SQL lives in the typed engine-sql member (readProjectionReadiness) that the engine
+  // facades bind to their own executeRaw, so the capture wraps that member's raw path: it records
+  // the same statement the engine issues while the probe still runs the real statement.
+  function recordingRaw(target: BrainEngine, captured: Array<{ sql: string; params?: unknown[]; opts?: Parameters<BrainEngine['executeRaw']>[2] }>): EngineRawRead {
+    return (async (sql: string, params?: unknown[], opts?: Parameters<BrainEngine['executeRaw']>[2]) => {
+      captured.push({ sql, params, opts });
+      return target.executeRaw(sql, params, opts);
+    }) as EngineRawRead;
+  }
+
   async function probeStatement(scope: ProjectionReadinessScope) {
-    const captured: Array<{ sql: string; params?: unknown[] }> = [];
-    const recording = { executeRaw: (sql: string, params?: unknown[]) => {
-      captured.push({ sql, params });
-      return engine.executeRaw(sql, params);
-    } } as unknown as BrainEngine;
+    const captured: Array<{ sql: string; params?: unknown[]; opts?: Parameters<BrainEngine['executeRaw']>[2] }> = [];
+    const raw = recordingRaw(engine, captured);
+    const recording = {
+      readProjectionReadinessGeneration: () => readProjectionReadinessGeneration(raw),
+      readProjectionReadiness: (probeScope: ProjectionReadinessScope) => readProjectionReadiness(raw, probeScope),
+    } as unknown as BrainEngine;
     const result = await withEnv({ GBRAIN_PROJECTION_READINESS_CACHE: '0' }, () => probeProjectionReadiness(recording, scope));
     const probe = captured.find(call => call.sql.includes('IS DISTINCT FROM'));
     expect(probe).toBeDefined();
@@ -92,10 +110,13 @@ describePostgres('projection readiness probe plan on Postgres (GBRA-156)', () =>
       const explain = async (sql: string, params?: unknown[], opts?: Parameters<BrainEngine['executeRaw']>[2]) =>
         JSON.stringify((await reader.executeRaw<Record<string, unknown>>(`EXPLAIN (ANALYZE, FORMAT JSON) ${sql}`, params, opts))[0]);
       const plans: Array<{ asRun: string; jitOn: string }> = [];
-      const recording = { executeRaw: async (sql: string, params?: unknown[], opts?: Parameters<BrainEngine['executeRaw']>[2]) => {
+      const raw: EngineRawRead = async (sql: string, params?: unknown[], opts?: Parameters<BrainEngine['executeRaw']>[2]) => {
         if (sql.includes('IS DISTINCT FROM')) plans.push({ asRun: await explain(sql, params, opts), jitOn: await explain(sql, params) });
         return reader.executeRaw(sql, params, opts);
-      } } as unknown as BrainEngine;
+      };
+      const recording = {
+        readProjectionReadiness: (probeScope: ProjectionReadinessScope) => readProjectionReadiness(raw, probeScope),
+      } as unknown as BrainEngine;
       const result = await withEnv({ GBRAIN_PROJECTION_READINESS_CACHE: '0' }, () =>
         probeProjectionReadiness(recording, { sourceIds: ['source-a', 'source-b'], excludePrivate: true, requireSafeChunks: true }));
       expect(result).toEqual({ status: 'ready', ready: true });
@@ -137,4 +158,28 @@ describePostgres('projection readiness probe plan on Postgres (GBRA-156)', () =>
       await engine.executeRaw('ANALYZE pages');
     }
   });
+
+  for (const [name, scope] of [
+    ['every source', {}],
+    ['one source', { sourceId: 'source-a' }],
+    ['a source grant without private pages', { sourceIds: ['source-a', 'source-b'], excludePrivate: true }],
+  ] as Array<[string, ProjectionReadinessScope]>) {
+    test(`countPendingProjections walks idx_pages_projection_waiting without scanning sealed pages (${name})`, async () => {
+      const captured: Array<{ sql: string; params?: unknown[]; opts?: Parameters<BrainEngine['executeRaw']>[2] }> = [];
+      const raw = recordingRaw(engine, captured);
+      const recording = {
+        countPendingProjectionPages: (countScope: ProjectionReadinessScope, relevance: CoverageRelevance) =>
+          countPendingProjectionPages(raw, countScope, relevance),
+      } as unknown as BrainEngine;
+      const relevance: CoverageRelevance = { all: false, types: ['concept'], patterns: ['filler'], pageIds: [], exactTopPageId: null, imageArm: false };
+      const count = await countPendingProjections(recording, scope, relevance);
+      expect(count).toMatchObject({ total: 0, could_affect: 0, capped: false });
+      expect(captured).toHaveLength(1);
+      const text = (await engine.executeRaw<Record<string, string>>(`EXPLAIN (ANALYZE, COSTS OFF) ${captured[0]!.sql}`, captured[0]!.params, captured[0]!.opts))
+        .map(row => Object.values(row)[0]).join('\n');
+      expect(text).toMatch(/Index Scan using idx_pages_projection_waiting on pages p\b/);
+      expect(text.split('\n').filter(line => line.includes('Seq Scan on pages') && !line.includes('never executed'))).toEqual([]);
+      expect(text.split('\n').filter(line => line.includes('idx_pages_source_id on pages p') && !line.includes('never executed'))).toEqual([]);
+    });
+  }
 });

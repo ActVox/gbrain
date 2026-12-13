@@ -139,10 +139,12 @@ gbrain auth register-client neuromancer-dept \
 
 The `register-client` command prints a `client_id` and `client_secret`.
 Note both. **Scope must include `admin`** for `run_doctor` (used by
-`gbrain remote doctor`) and generic background jobs. `submit_job` accepts
-only `sync`, `import`, `lint`, and `lint-fix` with the authenticated source's
-registered root, so the host refuses the `autopilot-cycle` job that
-`gbrain remote ping` submits; run maintenance on the brain host. See the
+`gbrain remote doctor`) and generic background jobs (`gbrain jobs submit|cancel|retry`,
+`gbrain remote ping --sync`). `gbrain remote ping` itself is a read-only
+connectivity check (`whoami`, falling back to authenticated `tools/list`) that
+works on read-only grants and repo-less brains; `submit_job` accepts only
+`sync`, `import`, `lint`, and `lint-fix` with the authenticated source's
+registered root. See the
 [authorization upgrade guide](../guides/authorization-upgrade.md#generic-remote-background-jobs).
 
 **Step 2 — On the thin client (neuromancer):**
@@ -520,6 +522,16 @@ on the owner host instead of copying ignored files. Upgrading removes the
 per-file path and hash maps releases before v0.60.69 stored with prepared
 transfers and clone recovery records (migration v218); only digests and counts
 remain.
+
+If the successor is a different Git repository, keep each repository's
+[commit ledger](../guides/shared-checkout-git.md#commit-ledger) in its own
+Git common directory. The transfer manifest verifies tracked working-tree
+files, and two repositories can match that manifest while having different
+commit histories. Create any commits in the successor through
+`gbrain git commit-push` rather than copying the predecessor's ledger: a
+copied ledger gives `foreign_writers` the predecessor's covered-window start
+(`ledger_start`) when it checks the successor, so pre-existing local commits
+in the successor can read as foreign instead of uncovered.
 
 Live, young or foreign legacy locks block activation regardless of expiry. For
 exact dead same-host holders only, preview with

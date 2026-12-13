@@ -47,6 +47,7 @@ import { stampDerivedRetirement } from '../persistence/derived-retirement-hold.t
 import { publishGeneration } from '../generations/publish.ts';
 import { clearApprovedSet, loadApprovedSet, previewChangedError, previewHash, saveApprovedSet } from '../persistence/preview-approval.ts';
 import { afterCursor, type RepairHandler, type RepairItem, type RepairItemOutcome, type RepairPlan, type RepairScope } from './core.ts';
+import { requireLegacyPart5Sql } from '../legacy-part5-surface.ts';
 
 export const STALE_ATOMS_RETIRED_BY = 'stale-atoms';
 export const STALE_ATOMS_INTENT = 'managed_maintenance_retire_stale_atoms';
@@ -76,7 +77,8 @@ interface StaleAtomItem extends RepairItem { atom: StaleAtom; hash: string; last
 interface ApprovedStaleAtom extends StaleAtom { selection: string[] }
 
 /** Live stale atoms of these sources, in (class, id) order; `atomId` narrows to one atom for the apply recheck. */
-async function staleAtoms(db: BrainEngine, sourceIds: string[], atomId?: number): Promise<Array<StaleAtom & { chars: number }>> {
+export async function staleAtoms(db: BrainEngine, sourceIds: string[], atomId?: number): Promise<Array<StaleAtom & { chars: number }>> {
+  requireLegacyPart5Sql(db, 'listStaleAtoms');
   const rows = await db.executeRaw<StaleAtom & { chars: number }>(`
     WITH atom AS (
       SELECT a.id, a.source_id, (SELECT s.incarnation::text FROM sources s WHERE s.id=a.source_id) AS incarnation,
@@ -119,6 +121,12 @@ async function staleAtoms(db: BrainEngine, sourceIds: string[], atomId?: number)
      ORDER BY CASE class WHEN 'origin_gone' THEN 1 ELSE 2 END, id`, [sourceIds, atomId ?? null]);
   return rows.map(row => ({ ...row, id: Number(row.id), managed: row.managed === true,
     origin_page_id: row.origin_page_id === null ? null : Number(row.origin_page_id), chars: Number(row.chars) }));
+}
+
+/** #8848: how many live atoms of these sources the preview would list, by class; doctor's atom_provenance_drift warns on these alone. */
+export async function countRetirableStaleAtoms(db: BrainEngine, sourceIds: string[]): Promise<Record<StaleAtomClass, number>> {
+  const atoms = await staleAtoms(db, sourceIds);
+  return { origin_gone: atoms.filter(atom => atom.class === 'origin_gone').length, origin_changed: atoms.filter(atom => atom.class === 'origin_changed').length };
 }
 
 function sameAtom(live: StaleAtom | undefined, approved: StaleAtom): boolean {

@@ -15,7 +15,7 @@
 > (`docs/benchmarks/2026-09-30-evidence-auto-v2.md`). Earlier history: whole
 > sessions beat chunks 361/400 against 253/400 while neighbor windows reached
 > only 285–292, and a lexical excerpt selector lost 53/60 → 48/60 (see
-> [`docs/eval/ANSWER_PACKET_RESULTS.md`](eval/ANSWER_PACKET_RESULTS.md)).
+> [`internal/docs/eval/ANSWER_PACKET_RESULTS.md`](../internal/docs/eval/ANSWER_PACKET_RESULTS.md)).
 
 Search returns ranked **chunks**. An agent that needs the surrounding
 conversation or section has to call `get_page` for each hit. Evidence delivery
@@ -196,19 +196,27 @@ parameter (when the fact was said or became true). A `valid_from` that only
 records the write time (within a minute of `created_at`) reads `unknown`, so a
 header never presents when a fact was written as when it became true. An open
 validity end reads `unknown`. When a conversation fact carries a slot
-(`location`, `employer` or `role`, tagged by a second small call after
-extraction on facts about a person whose page the extractor named exactly),
+(`location` including headquarters, `employer`, `role`, `team`, `manager`,
+`compensation`, `status`, `plan`, `valuation`, `budget`, or scoped
+`lead` / `vendor`, tagged by a second small call after extraction on facts
+about any live entity page whose page the extractor named exactly, or an
+unbacked two-word name tag),
 the facts block and the temporal fact reserve work out its end
-at read time: the start of the next different value for the same person, when
-that value came from the same conversation or its fact says the value changed
-(moved, joined, left and similar words). Otherwise both values stay open and
-the end reads `unknown`. Nothing is written. A question that asks for history
-(a history word, "oldest first", "held", or the slot named in the plural, such
-as job titles, employers or cities) about one slot of one named person or
+at read time: the start of the next different value for the same entity and
+slot, when that value came from the same conversation or its fact says the
+value changed (moved, relocated, joined, switched, took over, replaced and
+similar words). Otherwise both values stay open and the end reads `unknown`.
+Nothing is written. Read-time ends apply only to single-valued slots (and
+scoped functional slots such as `lead:ops` or `vendor:cloud`, where distinct
+functions never close one another); multi-valued attributes such as street
+addresses, policies, owners, advisors or projects never end each other. A
+question that asks for history (a history word, "oldest first", "held", a
+timeline, a point in time or years compared, or a single-valued slot named in
+the plural, such as job titles, employers or cities) about one named person or
 company, and not for its current value ("now", "currently", "these days"),
-also gets every value that entity has had in that slot that the caller may
-read, oldest first, each with its own window, inside the block's share and
-row count. The entity is the page the question names or, when no page
+also gets that entity's dated facts the caller may read, slotted or not,
+across one or several attributes, oldest first, each with its own window,
+inside the block's share and row count. The entity is the page the question names or, when no page
 matches, the one name tag (a name of two or more words saved with no page)
 whose words the question holds in order; two candidates match none. A page
 written later at `people/<tag>` takes over the tag's facts on this read. If
@@ -486,7 +494,7 @@ One result is returned per expanded page, at the page's best rank. `chunk_id`,
 best-ranked hit (anchor provenance).
 
 Response meta (`_meta.retrieval.delivery` over MCP; top-level `delivery` on
-`recall`):
+`recall` — omitted on happy-path lean remote MCP unless `dropped > 0`, `fallbacks` is non-empty, or `include_meta: true` is set):
 
 ```jsonc
 "delivery": {
@@ -511,7 +519,7 @@ Response meta (`_meta.retrieval.delivery` over MCP; top-level `delivery` on
 
 `recall` keeps its frozen v1 fields (`chunk`, `evidence`, char/4 packing via
 `budget_tokens`); with a non-`chunk` unit its `results[].chunk` carries the
-delivered text and each result gains `delivered`.
+delivered text and each result gains `delivered` (lean remote MCP keeps citation locators, `truncated`, and long-page / `conversation_over_budget` markers; pass `include_meta: true` for full token accounting).
 
 ### Fallback and drop codes
 

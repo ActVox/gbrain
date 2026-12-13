@@ -9,9 +9,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { load } from 'js-yaml';
+import { withEnv } from '../helpers/with-env.ts';
 import {
   HELPER_FAN_IN_LIMIT, SPECIAL_FILES, allTestFiles, changedFiles, defaultSeed, directImporters, expandHelper, iterationEstimateMs,
-  mineStressIterations, notStressedReason, parseFileList, planShards, profileFor, redact, reproduceLine, seededSample, validRef,
+  loadWeights, stressNeedsAddon, mineStressIterations, notStressedReason, parseFileList, planShards, profileFor, redact, reproduceLine, seededSample, validRef,
 } from '../../scripts/stress/plan.ts';
 
 const REPO = join(import.meta.dir, '..', '..');
@@ -194,14 +195,51 @@ describe('shards', () => {
     expect(iterationEstimateMs('test/other.test.ts', 'postgres-arm', measured)).toBe(150_000);
   });
 
-  test('scripts/stress/iteration-weights.json keeps the shape mine-iterations writes: sorted test paths, positive whole milliseconds', () => {
-    const weights = JSON.parse(readFileSync(join(REPO, 'scripts/stress/iteration-weights.json'), 'utf8')) as Record<string, unknown>;
-    const files = Object.keys(weights);
-    expect(files.length).toBeGreaterThan(0);
-    expect(files).toEqual([...files].sort((a, b) => (a < b ? -1 : 1)));
-    for (const [file, ms] of Object.entries(weights)) {
-      expect(file).toMatch(/^test\/.+\.test\.ts$/);
-      expect(Number.isInteger(ms) && (ms as number) > 0).toBe(true);
-    }
+  test('loadWeights falls back cleanly on a cold or corrupt cache and reads stress iteration weights from .context/shard-weights', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gbrain-stress-weights-'));
+    dirs.push(dir);
+    await withEnv({ GBRAIN_SHARD_WEIGHTS_DIR: undefined }, () => {
+      const cold = loadWeights(dir);
+      expect(cold.stress?.size ?? 0).toBe(0);
+      expect(iterationEstimateMs('test/a.serial.test.ts', 'serial', cold)).toBe(30_000);
+      const shards26 = planShards(
+        Array.from({ length: 26 }, (_, i) => ({
+          file: `test/s${i}.serial.test.ts`,
+          perIterationMs: iterationEstimateMs(`test/s${i}.serial.test.ts`, 'serial', cold),
+        })),
+        10,
+        25 * 60_000,
+      );
+      expect(shards26.length).toBeLessThan(25);
+      mkdirSync(join(dir, '.context', 'shard-weights'), { recursive: true });
+      writeFileSync(join(dir, '.context', 'shard-weights', 'stress-iteration-weights.json'), JSON.stringify({ 'test/a.test.ts': 12345 }) + '\n');
+      writeFileSync(join(dir, '.context', 'shard-weights', 'test-weights.json'), '{not-valid-json');
+      const warm = loadWeights(dir);
+      expect(warm.stress?.get('test/a.test.ts')).toBe(12345);
+      expect(warm.unit.size).toBe(0);
+    });
   });
+});
+
+
+test('addon stress work uses enabled costs, stays separate and caps seed-piece chunks at five', () => {
+  const empty = { unit: new Map(), serialSeconds: new Map(), e2e: new Map(), arms: new Map(), stress: new Map([['test/shadow-seed-pieces.test.ts', 731]]) };
+  const file = 'test/shadow-seed-pieces.test.ts';
+  expect(stressNeedsAddon(file)).toBe(true);
+  expect(stressNeedsAddon('test/e2e/shadow-write-compare-stdio.test.ts')).toBe(true);
+  expect(stressNeedsAddon('test/e2e/shadow-write-compare.test.ts')).toBe(true);
+  expect(iterationEstimateMs('test/e2e/shadow-write-compare.test.ts', 'e2e', empty)).toBe(180_000);
+  expect(stressNeedsAddon('test/scripts/nightly-e2e.test.ts')).toBe(false);
+  const perIterationMs = iterationEstimateMs(file, 'unit', empty);
+  expect(perIterationMs).toBe(111_000);
+  expect(iterationEstimateMs('test/shadow-write-compare.test.ts', 'unit', empty)).toBe(96_000);
+  const shards = planShards([
+    { file, perIterationMs, addon: true, setupMs: 180_000, maxIterations: 5 },
+    { file: 'test/a.test.ts', perIterationMs: 1_000, addon: false },
+  ], 10, 12 * 60_000);
+  const pieces = shards.flatMap(s => s.items).filter(i => i.file === file);
+  expect(pieces.map(i => i.count)).toEqual([4, 4, 2]);
+  expect(pieces.reduce((n, i) => n + i.count, 0)).toBe(10);
+  expect(shards.every(s => s.items.every(i => i.file === file) || s.items.every(i => i.file !== file))).toBe(true);
+  expect(shards.every(s => s.estimateMs <= 12 * 60_000)).toBe(true);
 });
