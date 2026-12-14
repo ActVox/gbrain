@@ -86,3 +86,20 @@ td { border-color: var(--border); }
   .metric-value { font-size: 25px; } .dashboard-metrics .metric { padding-right: 10px; } .page-title { font-size: 28px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+/* Brand listbox select (components/Select.tsx). No native <select> in the admin. */
+.gb-select { position: relative; width: 100%; }
+.gb-select-trigger { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 40px; padding: 8px 12px; text-align: left; font-size: 13px; color: var(--text-primary); background: var(--bg-primary); border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
+.gb-select-trigger:hover:not(:disabled) { background: var(--bg-tertiary); }
+.gb-select-trigger[aria-expanded='true'] { border-color: var(--accent); }
+.gb-select-trigger:disabled { opacity: .5; cursor: not-allowed; }
+.gb-select-trigger svg { flex-shrink: 0; color: var(--text-muted); }
+.gb-select-value { min-width: 0; overflow-wrap: anywhere; }
+.gb-select-placeholder { color: var(--text-muted); }
+.gb-select-list { position: absolute; z-index: 50; top: calc(100% + 4px); left: 0; right: 0; max-height: 280px; overflow-y: auto; margin: 0; padding: 4px; list-style: none; background: var(--bg-primary); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.18); }
+.gb-select-list:focus { outline: none; }
+.gb-select-option { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 36px; padding: 8px 10px; border-radius: 5px; font-size: 13px; color: var(--text-primary); cursor: pointer; }
+.gb-select-option.is-active { background: var(--bg-tertiary); }
+.gb-select-option[aria-selected='true'] { font-weight: 600; }
+.gb-select-option svg { flex-shrink: 0; color: var(--accent); }
+.filter-bar .gb-select, .gb-select-inline { width: auto; min-width: 180px; }

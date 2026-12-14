@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api';
 import type { GrantCatalog } from './ClientGrant';
+import { Select } from './Select';
 
 export interface SetupArtifact {
   kind: 'oauth-client-setup' | 'machine-client-setup'; version: 1;
@@ -55,15 +56,11 @@ export function ClientSetup({ clientId, grantTypes, revoked = false, grantRevisi
     {revoked ? <p>This client is revoked. Register a new client to connect another harness.</p> : <>
       <p className="grant-help">Registration grants access. Configure the intended harness, then verify an actual memory round trip there.</p>
       <label htmlFor="setup-harness">Harness</label>
-      <select id="setup-harness" value={harness} onChange={event => setHarness(event.target.value)} disabled={busy}>
-        {!catalog && <option value="generic">Generic MCP client</option>}
-        {catalog?.harnesses.map(adapter => <option key={adapter.id} value={adapter.id}>{adapter.label}</option>)}
-      </select>
+      <Select id="setup-harness" value={harness} onChange={setHarness} disabled={busy}
+        options={catalog ? catalog.harnesses.map(adapter => ({ value: adapter.id, label: adapter.label })) : [{ value: 'generic', label: 'Generic MCP client' }]} />
       {mixed && <>
-        <label htmlFor="setup-flow">Connection flow</label><select id="setup-flow" value={flow} onChange={event => setFlow(event.target.value)} disabled={busy}>
-          <option value="">Choose the flow supported by your harness</option>
-          <option value="authorization-code">Browser sign-in with PKCE</option><option value="client-credentials">Machine credentials</option>
-        </select>
+        <label htmlFor="setup-flow">Connection flow</label><Select id="setup-flow" value={flow} onChange={setFlow} disabled={busy} placeholder="Choose the flow supported by your harness"
+          options={[{ value: 'authorization-code', label: 'Browser sign-in with PKCE' }, { value: 'client-credentials', label: 'Machine credentials' }]} />
       </>}
       {setup && <>
         <dl className="oauth-consent-details" style={{ marginTop: 16 }}>
