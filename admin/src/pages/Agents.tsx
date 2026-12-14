@@ -5,6 +5,7 @@ import { ClientSetup } from '../components/ClientSetup';
 import { ClientLifecycle } from '../components/ClientLifecycle';
 import { Dialog } from '../components/Dialog';
 import { oauthRegistrationRequest, type ConnectionKind, type OAuthRegistrationDraft } from '../lib/oauth-registration';
+import { Select } from '../components/Select';
 
 interface Agent {
   id: string; name: string; auth_type: 'oauth' | 'api_key'; client_id?: string; client_name?: string;
@@ -141,17 +142,15 @@ function RegisterModal({ sources, sourcesReady, onClose, onRegistered }: { sourc
       <fieldset disabled={loading || uncertain} style={{ border: 0, padding: 0 }}>
         <label htmlFor="agent-name">Client name</label><input id="agent-name" data-autofocus value={name} placeholder="agent-example" onChange={event => { setName(event.target.value); setPreview(undefined); }} />
         <label htmlFor="oauth-connection-kind" style={{ marginTop: 16 }}>Connection type</label>
-        <select id="oauth-connection-kind" value={connection.kind} onChange={event => changeConnection({ ...connection, kind: event.target.value as ConnectionKind })}>
-          <option value="machine">Machine credentials</option><option value="public-pkce">Browser sign-in: public client with PKCE</option><option value="confidential-pkce">Browser sign-in: confidential client with PKCE</option>
-        </select>
+        <Select id="oauth-connection-kind" value={connection.kind} onChange={value => changeConnection({ ...connection, kind: value as ConnectionKind })}
+          options={[{ value: 'machine', label: 'Machine credentials' }, { value: 'public-pkce', label: 'Browser sign-in: public client with PKCE' }, { value: 'confidential-pkce', label: 'Browser sign-in: confidential client with PKCE' }]} />
         <p className="grant-help">Choose the method required by your MCP client. Browser sign-in requires the owner’s approval. Public clients use PKCE without a client secret.</p>
         {connection.kind !== 'machine' && <><label htmlFor="oauth-redirect-uris">Exact redirect URIs (one per line)</label>
           <textarea id="oauth-redirect-uris" rows={3} value={connection.redirectUris} onChange={event => changeConnection({ ...connection, redirectUris: event.target.value })} placeholder="https://client.example.com/oauth/callback" />
           <p className="grant-help">Copy these from the client’s OAuth settings. Keep the complete path and query. GBrain uses S256 PKCE.</p></>}
         {connection.kind === 'confidential-pkce' && <><label htmlFor="oauth-client-auth">Client secret authentication</label>
-          <select id="oauth-client-auth" value={connection.confidentialMethod} onChange={event => changeConnection({ ...connection, confidentialMethod: event.target.value as OAuthRegistrationDraft['confidentialMethod'] })}>
-            <option value="client_secret_post">client_secret_post (request body)</option><option value="client_secret_basic">client_secret_basic (HTTP Basic)</option>
-          </select></>}
+          <Select id="oauth-client-auth" value={connection.confidentialMethod} onChange={value => changeConnection({ ...connection, confidentialMethod: value as OAuthRegistrationDraft['confidentialMethod'] })}
+            options={[{ value: 'client_secret_post', label: 'client_secret_post (request body)' }, { value: 'client_secret_basic', label: 'client_secret_basic (HTTP Basic)' }]} /></>}
         {connection.kind === 'machine' && <p className="grant-help">Machine handoffs use client_secret_post to renew their access tokens.</p>}
         <div style={{ marginTop: 24 }}>{catalog && <GrantFields draft={draft} setDraft={next => { setDraft(next); setPreview(undefined); }} catalog={catalog} sources={sources} />}</div>
       </fieldset>

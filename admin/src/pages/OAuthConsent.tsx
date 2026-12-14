@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api';
 import { clearOAuthRequest, pendingOAuthRequest } from '../lib/oauth-request';
+import { Select } from '../components/Select';
 
 interface ConsentRequest {
   id: string; clientId: string; clientName: string; redirectUri: string;
@@ -60,9 +61,8 @@ export function OAuthConsentPage() {
         {request.sourceChoice.editable ? <>
           <dt><label htmlFor="consent-source">Write source</label></dt>
           <dd>
-            <select id="consent-source" value={sourceId} disabled={busy} onChange={event => setSourceId(event.target.value)}>
-              {request.sourceChoice.options.map(option => <option key={option.id} value={option.id}>{option.name === option.id ? option.id : `${option.name} (${option.id})`}</option>)}
-            </select>
+            <Select id="consent-source" value={sourceId} disabled={busy} onChange={setSourceId}
+              options={request.sourceChoice.options.map(option => ({ value: option.id, label: option.name === option.id ? option.id : `${option.name} (${option.id})` }))} />
             <div style={{ color: 'var(--text-secondary)', marginTop: 4 }}>This client reads and writes only this source. Change it later on the Agents page or with <code>gbrain auth rescope --client</code>.</div>
           </dd>
           <dt>Read sources</dt><dd>{sourceId}</dd>

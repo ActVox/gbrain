@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, ApiError, mutationOutcomeUnknown } from '../api';
+import { Select } from './Select';
 
 export interface Grant {
   clientId: string; clientName: string; profile: string | null; revision: number;
@@ -64,16 +65,13 @@ export function GrantFields({ draft, setDraft, sources, catalog, existing = fals
   const field = { marginBottom: 14 };
   return <>
     <div style={field}><label htmlFor="grant-profile">Permission profile</label>
-      <select id="grant-profile" value={draft.profile} onChange={e => setDraft({ ...draft, profile: e.target.value, applyProfile: true, scopes: '', editOperations: false, surface: ['operator', 'full'].includes(e.target.value) ? 'full' : 'starter' })}>
-        {catalog.profiles.map(profile => <option key={profile}>{profile}</option>)}
-      </select>
+      <Select id="grant-profile" value={draft.profile} onChange={profile => setDraft({ ...draft, profile, applyProfile: true, scopes: '', editOperations: false, surface: ['operator', 'full'].includes(profile) ? 'full' : 'starter' })}
+        options={catalog.profiles.map(profile => ({ value: profile, label: profile }))} />
       <p className="grant-help">Memory writer lets this agent recall, save, correct, and withdraw memory. Delegating profiles also allow selected server tools to run jobs.</p>
       {existing && <label className="checkbox-label"><input type="checkbox" checked={draft.applyProfile} onChange={e => change('applyProfile', e.target.checked)} />Apply this profile's current operation snapshot</label>}
     </div>
-    <div style={field}><label htmlFor="grant-source">Primary / write source</label><select id="grant-source" value={draft.source} onChange={e => change('source', e.target.value)}>
-      {!available.has(draft.source) && <option value={draft.source}>{draft.source} · unavailable</option>}
-      {sources.map(source => <option key={source.id} value={source.id}>{source.name} ({source.id})</option>)}
-    </select></div>
+    <div style={field}><label htmlFor="grant-source">Primary / write source</label><Select id="grant-source" value={draft.source} onChange={value => change('source', value)}
+      options={[...(!available.has(draft.source) ? [{ value: draft.source, label: `${draft.source} · unavailable` }] : []), ...sources.map(source => ({ value: source.id, label: `${source.name} (${source.id})` }))]} /></div>
     <fieldset style={{ border: 0, padding: 0, margin: '0 0 14px' }}><legend>Readable sources</legend>
       {[...sources, ...draft.reads.filter(id => !available.has(id)).map(id => ({ id, name: `${id} · unavailable` }))].map(source => <label className="checkbox-label" key={source.id}>
         <input type="checkbox" checked={draft.reads.includes(source.id)} onChange={e => change('reads', e.target.checked ? [...draft.reads, source.id] : draft.reads.filter(id => id !== source.id))} />{source.name}
@@ -86,9 +84,8 @@ export function GrantFields({ draft, setDraft, sources, catalog, existing = fals
       <div className="checkbox-group" style={{ maxHeight: 180, overflowY: 'auto' }}>{[...new Set([...catalog.delegatedTools, ...draft.tools])].map(tool => <label className="checkbox-label" key={tool}>
         <input type="checkbox" checked={draft.tools.includes(tool)} onChange={e => change('tools', e.target.checked ? [...draft.tools, tool] : draft.tools.filter(name => name !== tool))} />{tool}{!catalog.delegatedTools.includes(tool) ? ' · unavailable' : ''}
       </label>)}</div>
-      <label htmlFor="grant-namespace">Delegated write namespace</label><select id="grant-namespace" value={draft.namespace} onChange={e => change('namespace', e.target.value as 'job' | 'prefixes')}>
-        <option value="job">Each job's own wiki/agents/ directory</option><option value="prefixes">Explicit prefixes</option>
-      </select>
+      <label htmlFor="grant-namespace">Delegated write namespace</label><Select id="grant-namespace" value={draft.namespace} onChange={value => change('namespace', value as 'job' | 'prefixes')}
+        options={[{ value: 'job', label: "Each job's own wiki/agents/ directory" }, { value: 'prefixes', label: 'Explicit prefixes' }]} />
       {draft.namespace === 'prefixes' && <textarea aria-label="Delegated prefixes" rows={2} value={draft.delegatedPrefixes} onChange={e => change('delegatedPrefixes', e.target.value)} placeholder="work-example/" />}
     </fieldset>}
     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, ...field }}>
@@ -101,9 +98,8 @@ export function GrantFields({ draft, setDraft, sources, catalog, existing = fals
     <details style={field}><summary>Advanced permissions</summary>
       <label htmlFor="grant-scopes">Scope override</label><input id="grant-scopes" value={draft.scopes} onChange={e => change('scopes', e.target.value)} placeholder="Use profile scopes" />
       <p className="grant-help">Scopes allow eligible brain operations. Admin does not grant owner dashboard access or delegation.</p>
-      <label htmlFor="grant-surface">Visible tool catalog</label><select id="grant-surface" value={draft.surface} onChange={e => change('surface', e.target.value)}>
-        {['verbs', 'starter', 'full', 'default'].map(value => <option key={value}>{value}</option>)}
-      </select><p className="grant-help">Full shows all eligible tools; it does not grant additional authority.</p>
+      <label htmlFor="grant-surface">Visible tool catalog</label><Select id="grant-surface" value={draft.surface} onChange={value => change('surface', value)}
+        options={['verbs', 'starter', 'full', 'default'].map(value => ({ value, label: value }))} /><p className="grant-help">Full shows all eligible tools; it does not grant additional authority.</p>
       <label className="checkbox-label"><input type="checkbox" checked={draft.editOperations} onChange={e => change('editOperations', e.target.checked)} />Replace operation authority snapshot</label>
       {draft.editOperations && <><textarea aria-label="Allowed operations" rows={5} value={draft.operationSnapshot} onChange={e => change('operationSnapshot', e.target.value)} /><p className="grant-help">One operation name per line. An empty list denies every operation, including delegated tools.</p></>}
     </details>

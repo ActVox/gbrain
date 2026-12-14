@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../api';
+import { Select } from '../components/Select';
 
 interface LogEntry {
   id: number;
@@ -58,11 +59,8 @@ export function RequestLogPage() {
     <>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 24 }}>
         <h1 className="page-title" style={{ marginBottom: 0 }}>Request Log</h1>
-        <select value={agentFilter} onChange={e => { setAgentFilter(e.target.value); setPage(1); }}
-          style={{ background: 'var(--bg-secondary)', color: 'var(--text-primary)', border: '1px solid var(--border)', borderRadius: 6, padding: '4px 8px', fontSize: 13 }}>
-          <option value="all">All agents</option>
-          {[...agentMap.entries()].map(([id, name]) => <option key={id} value={id}>{name}</option>)}
-        </select>
+        <Select className="gb-select-inline" ariaLabel="Filter by agent" value={agentFilter} onChange={value => { setAgentFilter(value); setPage(1); }}
+          options={[{ value: 'all', label: 'All agents' }, ...[...agentMap.entries()].map(([id, name]) => ({ value: id, label: name }))]} />
       </div>
 
       {data.rows.length === 0 ? (

@@ -1,16 +1,24 @@
 import type { Page } from '@playwright/test';
 import { createHash, randomBytes } from 'node:crypto';
+import type { Locator } from '@playwright/test';
 import { test, expect, openOwnerClients, downloadJson } from './fixtures';
+
+// The admin draws its own listbox select (components/Select.tsx), not a native <select>.
+async function choose(trigger: Locator, value: string) {
+  await trigger.click();
+  await trigger.page().getByRole('listbox').locator(`[data-value="${value}"]`).click();
+  await expect(trigger).toHaveAttribute('data-value', value);
+}
 
 async function register(page: Page, kind: 'machine' | 'public-pkce' | 'confidential-pkce', redirects = 'https://client.example.com/callback', profile = 'memory-reader') {
   const name = `browser-${kind}-${randomBytes(4).toString('hex')}`;
   await page.getByRole('button', { name: '+ OAuth Client', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Register OAuth client', exact: true });
   await dialog.getByLabel('Client name', { exact: true }).fill(name);
-  await dialog.getByLabel('Connection type', { exact: true }).selectOption(kind);
+  await choose(dialog.getByLabel('Connection type', { exact: true }), kind);
   if (kind !== 'machine') await dialog.getByLabel('Exact redirect URIs (one per line)', { exact: true }).fill(redirects);
-  if (kind === 'confidential-pkce') await dialog.getByLabel('Client secret authentication', { exact: true }).selectOption('client_secret_basic');
-  await dialog.getByLabel('Permission profile', { exact: true }).selectOption(profile);
+  if (kind === 'confidential-pkce') await choose(dialog.getByLabel('Client secret authentication', { exact: true }), 'client_secret_basic');
+  await choose(dialog.getByLabel('Permission profile', { exact: true }), profile);
   await dialog.getByRole('button', { name: 'Preview permissions', exact: true }).click();
   await expect(dialog.getByRole('heading', { name: 'Review connection', exact: true })).toBeVisible();
   await dialog.getByRole('button', { name: 'Register with reviewed permissions', exact: true }).click();
@@ -118,9 +126,9 @@ test('a self-registered client\'s first consent offers a source picker and posts
   const pending = new URL(response.headers.get('location')!, brain.url).searchParams.get('oauth_request')!;
   await page.goto(await brain.loginLink(pending));
   const picker = page.getByLabel('Write source', { exact: true });
-  await expect(picker).toHaveValue('default');
+  await expect(picker).toHaveAttribute('data-value', 'default');
   await expect(page.getByText('This client reads and writes only this source.', { exact: false })).toBeVisible();
-  await picker.selectOption('wiki-example');
+  await choose(picker, 'wiki-example');
   const posted = page.waitForRequest(request => request.method() === 'POST' && request.url().includes('/admin/api/oauth-requests/'));
   await page.getByRole('button', { name: 'Approve access', exact: true }).click();
   expect(JSON.parse((await posted).postData()!)).toMatchObject({ decision: 'approve', source_id: 'wiki-example' });
@@ -138,7 +146,7 @@ test('owner can edit access, invalidate tokens, revoke and delete through review
   const setup = page.getByRole('region', { name: 'Set up this client', exact: true });
   await expect(setup.locator('dd').filter({ hasText: /^read write$/ })).toHaveCount(1);
   await page.getByText('Edit access levels', { exact: true }).click();
-  await page.getByLabel('Permission profile', { exact: true }).selectOption('memory-reader');
+  await choose(page.getByLabel('Permission profile', { exact: true }), 'memory-reader');
   await page.getByRole('button', { name: 'Preview changes', exact: true }).click();
   await page.getByRole('button', { name: 'Apply reviewed changes', exact: true }).click();
   await expect(page.getByText('Permissions saved. Credentials are unchanged.', { exact: true })).toBeVisible();
@@ -199,7 +207,7 @@ test('a lost registration response recovers the committed client without registe
   await page.getByRole('button', { name: '+ OAuth Client', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Register OAuth client', exact: true });
   await dialog.getByLabel('Client name', { exact: true }).fill(name);
-  await dialog.getByLabel('Connection type', { exact: true }).selectOption('public-pkce');
+  await choose(dialog.getByLabel('Connection type', { exact: true }), 'public-pkce');
   await dialog.getByLabel('Exact redirect URIs (one per line)', { exact: true }).fill('https://client.example.com/callback');
   await dialog.getByRole('button', { name: 'Preview permissions', exact: true }).click();
   await dialog.getByRole('button', { name: 'Register with reviewed permissions', exact: true }).click();
@@ -228,7 +236,7 @@ test('a lost permission-change response requires inspection and refreshes the se
     await route.abort('failed');
   });
   await page.getByText('Edit access levels', { exact: true }).click();
-  await page.getByLabel('Permission profile', { exact: true }).selectOption('memory-reader');
+  await choose(page.getByLabel('Permission profile', { exact: true }), 'memory-reader');
   await page.getByRole('button', { name: 'Preview changes', exact: true }).click();
   await page.getByRole('button', { name: 'Apply reviewed changes', exact: true }).click();
   await expect(page.getByRole('alert').filter({ hasText: 'The change may have completed' })).toBeVisible();
