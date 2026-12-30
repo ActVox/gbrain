@@ -137,6 +137,23 @@ test('Next and a change of page start at the top', async ({ page, brain }) => {
   expect(await page.evaluate(() => scrollY)).toBe(0);
 });
 
+test('on a phone the tab bar leaves while a person types, nothing changes its size, and no row shows above the capsule', async ({ browser, brain }) => {
+  const context = await browser.newContext({ viewport: phone, hasTouch: true, isMobile: browser.browserType().name() !== 'firefox' });
+  const page = await context.newPage();
+  await page.goto(await brain.loginLink());
+  await open(page, brain.url, 'dashboard');
+  const field = page.getByPlaceholder('Agent or operation'); const bar = page.getByRole('navigation', { name: 'Pages' });
+  const size = () => field.evaluate(e => { const r = e.getBoundingClientRect(); return [r.left, r.width, r.height, visualViewport!.scale, document.documentElement.scrollWidth]; });
+  await expect(bar).toBeVisible(); const before = await size();
+  await field.tap(); await field.pressSequentially('search');
+  await expect(bar).toBeHidden(); expect(await size()).toEqual(before);
+  await field.blur();
+  await expect(bar).toBeVisible(); expect(await size()).toEqual(before);
+  const strip = await page.locator('.app').evaluate(e => { const s = getComputedStyle(e, '::before'); const head = document.querySelector('.phone-head')!.getBoundingClientRect(); return { end: parseFloat(s.top) + parseFloat(s.height), top: head.top, bottom: head.bottom }; });
+  expect(strip.end).toBeGreaterThan(strip.top); expect(strip.end).toBeLessThan(strip.bottom);
+  await context.close();
+});
+
 test('a write that waits is not an error, and the log can find waiting and denied requests', async ({ page, brain }) => {
   await page.goto(await brain.loginLink());
   await requestLog(page, [row(1, { operation: 'put_page', status: 'accepted_pending' }), row(2, { status: 'denied_after_list' })]);

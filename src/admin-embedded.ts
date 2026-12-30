@@ -7,9 +7,9 @@
 // the request path the express handler sees to (resolved-path, mime).
 
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_0_assets_index_BAyBeJuQ_css from '../admin/dist/assets/index-BAyBeJuQ.css' with { type: 'file' };
+import A_0_assets_index_CLkYbVZ5_css from '../admin/dist/assets/index-CLkYbVZ5.css' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_1_assets_index_OFItvI7i_js from '../admin/dist/assets/index-OFItvI7i.js' with { type: 'file' };
+import A_1_assets_index_n2PSDFrX_js from '../admin/dist/assets/index-n2PSDFrX.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
 import A_2_brand_JetBrainsMono_OFL_txt from '../admin/dist/brand/JetBrainsMono-OFL.txt' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
@@ -35,8 +35,8 @@ export interface AdminAsset {
 }
 
 export const ADMIN_ASSETS: Record<string, AdminAsset> = {
-  "/admin/assets/index-BAyBeJuQ.css": { path: A_0_assets_index_BAyBeJuQ_css as unknown as string, mime: "text/css; charset=utf-8" },
-  "/admin/assets/index-OFItvI7i.js": { path: A_1_assets_index_OFItvI7i_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/index-CLkYbVZ5.css": { path: A_0_assets_index_CLkYbVZ5_css as unknown as string, mime: "text/css; charset=utf-8" },
+  "/admin/assets/index-n2PSDFrX.js": { path: A_1_assets_index_n2PSDFrX_js as unknown as string, mime: "application/javascript; charset=utf-8" },
   "/admin/brand/JetBrainsMono-OFL.txt": { path: A_2_brand_JetBrainsMono_OFL_txt as unknown as string, mime: "text/plain; charset=utf-8" },
   "/admin/brand/README.txt": { path: A_3_brand_README_txt as unknown as string, mime: "text/plain; charset=utf-8" },
   "/admin/brand/apple-touch-icon.png": { path: A_4_brand_apple_touch_icon_png as unknown as string, mime: "image/png" },
