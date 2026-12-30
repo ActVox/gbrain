@@ -38,15 +38,16 @@ function mountDashboard() {
   };
   const modules: Record<string, unknown> = {
     react: { ...react, default: react },
+    'react/jsx-runtime': { jsx: () => null, jsxs: () => null, Fragment: 'fragment' },
     '../api': { api: { stats: async () => ({}), health: async () => ({}) } },
     '../lib/visibility-poll': { startVisibilityPoll: () => () => {} },
   };
   // test-reads-source-ok[structural]: the admin app has no component harness, so its real Dashboard effect is transpiled and run against fakes.
   const source = readFileSync('admin/src/pages/Dashboard.tsx', 'utf8');
-  const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.React, esModuleInterop: true, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true, target: ts.ScriptTarget.ES2022 } }).outputText;
   const module = { exports: {} as { DashboardPage?: () => unknown } };
   runInNewContext(js, {
-    module, exports: module.exports, require: (id: string) => modules[id],
+    module, exports: module.exports, require: (id: string) => modules[id] ?? {}, // display components are never rendered here
     EventSource: FakeEventSource, document: {}, Date, JSON,
     setTimeout: (fn: () => void) => { timers.push(fn); return timers.length; },
   });

@@ -1,0 +1,121 @@
+/* Lists, tables, numbers, and the pages with their own shape. */
+.narrow { max-width: 720px !important; }
+.block { margin-top: 36px; }
+.page-head + .block { margin-top: 8px; }
+.block > h2 { margin-bottom: 8px; }
+.block > .muted { margin-bottom: 12px; }
+.block > .rows + .muted { margin-top: 12px; }
+.main p + .btn { margin-top: 4px; }
+.empty { padding: 20px 0; color: var(--text-muted); }
+.data-freshness { margin: 0 0 16px; font-size: 13px; }
+.section-title { margin: 28px 0 8px; font-size: 15px; font-weight: 600; letter-spacing: 0; text-transform: none; color: var(--text-primary); }
+.summary { color: var(--text-secondary); }
+.list-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 16px; margin: 0 0 12px; }
+.list-tools input[type='search'] { flex: 1; min-width: 180px; max-width: 320px; margin-left: auto; }
+
+.metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0; margin: 0; border-block: 1px solid var(--border); padding: 20px 0; }
+.metrics-three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.metric { min-width: 0; padding: 0 20px; background: none; border-radius: 0; border-left: 1px solid var(--border); }
+.metric:first-child { padding-left: 0; border-left: 0; }
+.metric-label { margin: 0; font-size: 14px; color: var(--text-secondary); }
+.metric-value { margin: 4px 0; font-size: 28px; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.metric-help { font-size: 13px; }
+.needs-look .metric-value { color: var(--warning); }
+
+.rows { list-style: none; border-top: 1px solid var(--border); }
+.row { display: block; width: 100%; padding: 12px 0; background: none; border: 0; border-bottom: 1px solid var(--border); text-align: left; }
+button.row { cursor: pointer; }
+.row-line { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }
+.row-line > :first-child { min-width: 0; }
+.row-name { display: block; font-weight: 600; }
+.row-name.mono { font-weight: 500; font-size: 14px; }
+.row-meta { display: block; margin-top: 2px; font-size: 14px; color: var(--text-muted); }
+.row-time { flex-shrink: 0; font-size: 14px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.row-with-actions { display: flex; align-items: center; gap: 4px; }
+.row-text { flex: 1; min-width: 0; }
+.error-message { overflow-wrap: anywhere; }
+
+.data-table th { padding: 10px 12px; font-size: 13px; font-weight: 500; letter-spacing: 0; text-transform: none; color: var(--text-muted); vertical-align: bottom; }
+.data-table td { padding: 11px 12px; font-size: 14px; border-color: var(--border); vertical-align: top; }
+.data-table th:first-child, .data-table td:first-child { padding-left: 0; }
+.data-table th:last-child, .data-table td:last-child { padding-right: 0; }
+.data-table .number { text-align: right; }
+.data-table tbody tr[class], .data-table tbody tr { cursor: default; }
+.data-table tr:has(.client-name-button) { cursor: pointer; }
+tr:hover td { background: none; }
+@media (hover: hover) { .data-table tr:has(.client-name-button):hover td { background: var(--bg-secondary); } }
+.data-table .needs-person { display: block; white-space: nowrap; font-size: 13px; }
+.client-name-button { font-weight: 500; }
+.client-name-button.mono { font-family: var(--font-mono); font-size: 13px; white-space: nowrap; }
+.request-text { max-width: 340px; overflow-wrap: anywhere; color: var(--text-muted); }
+/* A name can be one very long word. It wraps, so the page never scrolls sideways. */
+.name-cell { min-width: 200px; overflow-wrap: anywhere; }
+.pagination { gap: 12px 16px; flex-wrap: wrap; padding: 16px 0; font-size: 14px; color: var(--text-muted); }
+.pagination .button-row { margin: 0; }
+.pagination button { padding: 7px 16px; background: none; border-color: var(--border-control); border-radius: 999px; font-size: 14px; }
+.activity-heading { display: flex; align-items: center; gap: 14px; margin-bottom: 4px; font-size: 14px; }
+.hint { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; padding: 4px 4px 4px 16px; background: var(--bg-secondary); border-radius: 12px; }
+.hint a { font-weight: 600; }
+.notice p { margin-bottom: 12px; }
+#passkeys-title ~ .rows { margin-bottom: 16px; }
+
+/* A label and a value. */
+.facts, .oauth-consent-details { display: grid; grid-template-columns: 160px minmax(0, 1fr); gap: 0; margin: 0; }
+.facts dt, .oauth-consent-details dt { padding: 9px 16px 9px 0; border-bottom: 1px solid var(--border); color: var(--text-muted); }
+.facts dd, .oauth-consent-details dd { margin: 0; padding: 9px 0; border-bottom: 1px solid var(--border); overflow-wrap: break-word; min-width: 0; }
+dd .icon-btn { margin: -2px 0; }
+dd .badge { margin: 0 6px 4px 0; }
+dd > .fold { border: 0; } dd > .fold > summary { min-height: 0; }
+
+/* Server charts have fixed dark colors; these rules give them the theme. */
+.chart svg { display: block; width: 100%; height: auto; max-width: 600px; }
+.chart text { fill: var(--text-muted); font-family: var(--font-sans); }
+.chart rect[fill='#0a0a0f'] { fill: transparent; } .chart rect[fill='#14141f'] { fill: var(--bg-tertiary); } .chart rect[fill='#3b82f6'] { fill: var(--success); }
+.chart polyline { stroke: var(--text-primary); } .chart circle { fill: var(--text-primary); }
+
+.consent > .page-title { margin-bottom: 8px; }
+.consent > .muted { margin-bottom: 12px; }
+.consent-client { font-weight: 600; }
+.consent-actions { position: sticky; bottom: 0; z-index: 30; display: flex; justify-content: flex-end; gap: 12px; margin-top: 16px; padding: 12px 0; background: var(--bg-primary); }
+
+.login-page { align-items: flex-start; min-height: 100dvh; padding: max(12vh, calc(var(--safe-top) + 24px)) 20px calc(var(--safe-bottom) + 32px); }
+.login-box { width: 100%; max-width: 400px; }
+.login-brand { display: flex; align-items: center; gap: 10px; margin-bottom: 40px; font-weight: 600; }
+.login-brand img { width: 32px; height: 32px; object-fit: contain; }
+.login-logo { margin-bottom: 16px; font-size: 32px; }
+.login-box > p, .login-others p { margin-bottom: 16px; }
+.login-others h2 { margin-bottom: 8px; }
+.login-others h3 { font-size: 14px; font-weight: 500; }
+.login-others .grant-help { margin: 12px 0 20px; }
+.login-others .btn-wide { margin-top: 12px; }
+.login-passkey { display: grid; gap: 8px; margin-top: 24px; }
+.login-passkey + .login-others { margin-top: 24px; }
+
+@media (max-width: 1180px) { .wide-only { display: none; } }
+@media (max-width: 1000px) { .metrics:not(.metrics-three) { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 20px; } .metrics:not(.metrics-three) .metric:nth-child(odd) { padding-left: 0; border-left: 0; } }
+@media (max-width: 768px), (max-height: 500px) and (pointer: coarse) {
+  .narrow { max-width: none !important; }
+  .metrics { padding: 16px 0; }
+  .metric { padding: 0 12px 0 16px; }
+  .metric-value { font-size: 26px; }
+  .block { margin-top: 32px; }
+  .list-tools > .summary { width: 100%; }
+  .list-tools input[type='search'] { flex-basis: 100%; max-width: none; margin: 0; }
+  .list-tools .segmented { width: 100%; } .segmented button { flex: 1; padding-inline: 8px; }
+  /* Two short values share a line. A long value takes its own line and is never cut. */
+  .list-tools-pair { gap: 8px; } .list-tools-pair > .gb-select { flex: 1 1 max-content; width: auto; max-width: 100%; min-width: 0; }
+  .row { padding: 13px 0; }
+  .pagination .button-row { width: 100%; } .pagination button { flex: 1; font-size: 15px; }
+  .is-deciding .main { padding-bottom: calc(var(--safe-bottom) + 92px); }
+  .consent-actions { position: fixed; inset: auto 0 0 0; margin: 0; padding: 12px max(16px, var(--safe-right)) calc(12px + var(--safe-bottom)) max(16px, var(--safe-left)); background: var(--bg-primary); border-top: 1px solid var(--border); }
+  .consent-actions .btn { flex: 1; min-height: 48px; }
+  .login-page { padding-top: calc(var(--safe-top) + 32px); }
+  .login-brand { margin-bottom: 32px; }
+}
+@media (max-width: 640px) {
+  .facts, .oauth-consent-details { grid-template-columns: minmax(0, 1fr); }
+  .facts dt, .oauth-consent-details dt { padding: 10px 0 0; border: 0; font-size: 14px; }
+  .facts dd, .oauth-consent-details dd { margin: 0; padding: 2px 0 10px; }
+  .metrics-three .metric-help { display: none; }
+  .chart text { font-size: 20px; } /* The drawing is 600 px wide; at 360 px this reads as 12 px. */
+}

@@ -536,6 +536,8 @@ export function opAllowedForBoundClient(
   if (isRead) return true;
   if (BOUND_CLIENT_META_OPS.has(op.name)) return op.name === 'request_tools' || !degraded;
   if (degraded) return false;
+  // ActVox: a client that may submit a job may read its result; the handler answers only the owner of the job.
+  if (op.name === 'get_agent_job' && op.mutating !== true) return true;
   return CLIENT_FENCED_WRITE_OPS.has(op.name);
 }
 

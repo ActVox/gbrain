@@ -236,6 +236,7 @@ src/commands/serve-http-api-keys.ts	execute_raw	2
 src/commands/serve-http-clients.ts	execute_raw	1
 src/commands/serve-http-mcp.ts	execute_raw	6
 src/commands/serve-http-metrics.ts	execute_raw	2
+src/commands/serve-http-passkeys.ts	execute_raw	2	ActVox fork-only file: the advisory lock and the SELECT ... FOR UPDATE of one config row in one transaction; no typed engine method locks a config row, and a fork method would patch both upstream engines
 src/commands/serve-http-registration.ts	execute_raw	2
 src/commands/serve-http-registration.ts	sql_template	3
 src/commands/serve-http-webhooks.ts	execute_raw	5

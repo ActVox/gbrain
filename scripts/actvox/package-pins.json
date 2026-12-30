@@ -1,7 +1,9 @@
 {
-  "_comment": "ActVox dependency security floors. The upstream-merge resolver keeps the higher of upstream's and these ranges, so an upstream bump past a floor is never downgraded.",
+  "_comment": "ActVox dependency security floors and fork-only dependencies. The upstream-merge resolver keeps the higher of upstream's and these ranges, so an upstream bump past a floor is never downgraded, and it adds an entry that upstream does not have. @simplewebauthn/server is fork-only: src/commands/serve-http-passkeys.ts verifies owner passkeys with it. reflect-metadata is fork-only too: that library needs it loaded first in the compiled binary.",
   "dependencies": {
-    "marked": "^18.0.5"
+    "@simplewebauthn/server": "14.2.1",
+    "marked": "^18.0.5",
+    "reflect-metadata": "0.2.2"
   },
   "overrides": {
     "@hono/node-server": "^2.0.10",

@@ -7,6 +7,7 @@
 import { setCliExitVerdict } from '../../core/cli-force-exit.ts';
 import { writeCliError } from '../../cli/cli-error.ts';
 import { opError, OperationError } from '../../core/ops/contract.ts';
+import { PASSKEYS_CONFIG_PREFIX } from '../../core/config-snapshot.ts';
 import { ACTION_APPROVAL_PREFIX, assertConfigKeyWritable, POLICY_APPROVAL_PREFIX, POLICY_ENFORCEMENT_KEY } from '../../core/policy/authority.ts';
 
 const RESERVED_PREFIXES = [POLICY_APPROVAL_PREFIX, POLICY_ENFORCEMENT_KEY, ACTION_APPROVAL_PREFIX];
@@ -33,7 +34,9 @@ export async function runReservedConfigKey(args: string[]): Promise<boolean> {
       'Use a narrower pattern; policy approvals change only through gbrain policy, run by the owner.'), args);
   }
   const key = args.filter(a => a !== '--raw')[1];
-  if (!key || !RESERVED_PREFIXES.some(r => key.startsWith(r))) return false;
+  // ActVox fork: `unset` removes the owner passkeys (the emergency command); `set` is refused.
+  const passkeys = action === 'set' && key?.startsWith(PASSKEYS_CONFIG_PREFIX);
+  if (!key || !(passkeys || RESERVED_PREFIXES.some(r => key.startsWith(r)))) return false;
   try {
     assertConfigKeyWritable(key);
     return true;

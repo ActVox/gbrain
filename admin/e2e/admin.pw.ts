@@ -145,7 +145,7 @@ test('owner can edit access, invalidate tokens, revoke and delete through review
   await page.getByRole('button', { name, exact: true }).click();
   const setup = page.getByRole('region', { name: 'Set up this client', exact: true });
   await expect(setup.locator('dd').filter({ hasText: /^read write$/ })).toHaveCount(1);
-  await page.getByText('Edit access levels', { exact: true }).click();
+  await page.getByText('Edit permissions', { exact: true }).click();
   await choose(page.getByLabel('Permission profile', { exact: true }), 'memory-reader');
   await page.getByRole('button', { name: 'Preview changes', exact: true }).click();
   await page.getByRole('button', { name: 'Apply reviewed changes', exact: true }).click();
@@ -169,7 +169,8 @@ test('owner can edit access, invalidate tokens, revoke and delete through review
   await page.getByRole('button', { name: 'Revoke client', exact: true }).click();
   await page.getByRole('button', { name: 'Confirm revoke client', exact: true }).click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
-  await expect(page.getByRole('row').filter({ has: page.getByRole('button', { name, exact: true }) })).toContainText('revoked');
+  await page.getByRole('button', { name: /^Show \d+ revoked$/ }).click();
+  await expect(page.getByRole('row').filter({ has: page.getByRole('button', { name, exact: true }) })).toContainText('Revoked');
   expect((await issue()).status).not.toBe(200);
   await page.getByRole('button', { name, exact: true }).click();
   await page.getByRole('button', { name: 'Delete client', exact: true }).click();
@@ -188,8 +189,7 @@ test('unavailable clients and sources are visible and registration stays disable
   await expect(page.getByRole('button', { name: '+ OAuth Client', exact: true })).toBeDisabled();
   await page.unroute('**/admin/api/agents');
   await page.unroute('**/admin/api/sources');
-  await page.getByRole('button', { name: 'Retry clients', exact: true }).click();
-  await page.getByRole('button', { name: 'Retry sources', exact: true }).click();
+  for (const what of ['load clients', 'load current sources']) await page.getByRole('alert').filter({ hasText: `Could not ${what}` }).getByRole('button', { name: 'Try again', exact: true }).click();
   await expect(page.getByRole('button', { name: '+ OAuth Client', exact: true })).toBeEnabled();
 });
 
@@ -235,7 +235,7 @@ test('a lost permission-change response requires inspection and refreshes the se
     expect(committed.status()).toBe(200);
     await route.abort('failed');
   });
-  await page.getByText('Edit access levels', { exact: true }).click();
+  await page.getByText('Edit permissions', { exact: true }).click();
   await choose(page.getByLabel('Permission profile', { exact: true }), 'memory-reader');
   await page.getByRole('button', { name: 'Preview changes', exact: true }).click();
   await page.getByRole('button', { name: 'Apply reviewed changes', exact: true }).click();
@@ -276,17 +276,17 @@ test('a refresh failure preserves loaded clients until a successful retry', asyn
   const { name } = await register(page, 'public-pkce');
   await page.getByRole('button', { name: 'Close Client registered', exact: true }).click();
   const row = page.getByRole('row').filter({ has: page.getByRole('button', { name, exact: true }) });
-  await expect(row).toContainText('active');
+  await expect(row).toContainText('Never connected');
   await page.route('**/admin/api/agents', route => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'service_unavailable' }) }));
   await page.getByRole('button', { name: 'Refresh clients', exact: true }).click();
   const error = page.getByRole('alert').filter({ hasText: 'Showing previously loaded clients.' });
   await expect(error).toBeVisible();
-  await expect(row).toContainText('active');
+  await expect(row).toContainText('Never connected');
   await expect(page.getByText('No clients registered. Register a client to grant access to a harness.', { exact: true })).toHaveCount(0);
   await page.unroute('**/admin/api/agents');
-  await page.getByRole('button', { name: 'Retry clients', exact: true }).click();
+  await page.getByRole('button', { name: 'Try again', exact: true }).click();
   await expect(error).toHaveCount(0);
-  await expect(row).toContainText('active');
+  await expect(row).toContainText('Never connected');
 });
 
 test('a lost lifecycle response requires inspection before another action', async ({ page, brain }) => {
@@ -311,7 +311,8 @@ test('a lost lifecycle response requires inspection before another action', asyn
   }
   await page.getByRole('button', { name: 'Reload client list', exact: true }).click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
-  await expect(page.getByRole('row').filter({ has: page.getByRole('button', { name, exact: true }) })).toContainText('revoked');
+  await page.getByRole('button', { name: /^Show \d+ revoked$/ }).click();
+  await expect(page.getByRole('row').filter({ has: page.getByRole('button', { name, exact: true }) })).toContainText('Revoked');
   await page.getByRole('button', { name, exact: true }).click();
   await expect(page.getByText('This client is revoked. Register a new client to connect another harness.', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Revoke client', exact: true })).toHaveCount(0);
@@ -325,10 +326,10 @@ test('a lost lifecycle response requires inspection before another action', asyn
 test('the owner login page leads with the owner\'s own command, keeps a waiting request, and never shows a login link', async ({ page, brain }) => {
   const request = 'a'.repeat(64);
   await page.goto(`${brain.url}/admin/?oauth_request=${request}`);
-  await expect(page.getByRole('heading', { name: 'GBrain owner login', exact: true })).toBeVisible();
-  const command = page.getByLabel('Owner login command', { exact: true });
-  await expect(command).toHaveValue(`gbrain mcp admin login-link --url '${brain.url}/mcp' --oauth-request ${request} --admin-token-file ~/.gbrain/serve/admin-token`);
-  await expect(page.getByRole('status').filter({ hasText: 'waiting for your approval' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Owner sign-in', exact: true })).toBeVisible();
+  const command = page.getByLabel('Owner sign-in command', { exact: true });
+  await expect(command).toHaveText(`gbrain mcp admin login-link --url '${brain.url}/mcp' --oauth-request ${request} --admin-token-file ~/.gbrain/serve/admin-token`);
+  await expect(page.getByRole('status').filter({ hasText: 'waits for your approval' })).toBeVisible();
   await expect(page.getByLabel('Prompt for the host administrator', { exact: true })).toBeHidden();
   await page.getByText('Someone else runs the brain host', { exact: true }).click();
   await expect(page.getByLabel('Prompt for the host administrator', { exact: true })).toContainText(`--oauth-request ${request}`);

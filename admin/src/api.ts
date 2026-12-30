@@ -1,7 +1,7 @@
 const BASE = '';
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number, readonly outcome?: 'failed' | 'unknown') { super(message); }
+  constructor(message: string, readonly status: number, readonly outcome?: 'failed' | 'unknown', readonly code?: string) { super(message); }
 }
 
 export function mutationOutcomeUnknown(cause: unknown): boolean {
@@ -14,7 +14,7 @@ export function mutationOutcomeUnknown(cause: unknown): boolean {
 // bootstrap token in browser JS state. On 401, redirect to login —
 // no auto-reauth via saved token, no localStorage/sessionStorage read.
 // The HttpOnly cookie set by /admin/login is the only session credential.
-async function apiFetch(path: string, options?: RequestInit) {
+export async function apiFetch(path: string, options?: RequestInit) {
   const res = await fetch(`${BASE}${path}`, {
     ...options,
     credentials: 'same-origin',
@@ -27,7 +27,7 @@ async function apiFetch(path: string, options?: RequestInit) {
     const message = typeof body?.message === 'string' ? body.message : typeof body?.error === 'string' ? body.error : `HTTP ${res.status}`;
     const remedy = typeof body?.next_action === 'string' ? ` ${body.next_action}` : '';
     const outcome = body?.outcome === 'unknown' || body?.outcome === 'failed' ? body.outcome : undefined;
-    throw new ApiError(message + remedy + retry, res.status, outcome);
+    throw new ApiError(message + remedy + retry, res.status, outcome, typeof body?.code === 'string' ? body.code : undefined);
   }
   return res.json();
 }

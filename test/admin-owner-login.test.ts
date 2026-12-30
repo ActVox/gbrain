@@ -36,7 +36,7 @@ describe('owner login strings', () => {
 
   test('the Chromium suite still drives the login page with a waiting request', () => {
     const browser = readFileSync('admin/e2e/admin.pw.ts', 'utf8');
-    expect(browser).toContain("getByLabel('Owner login command', { exact: true })");
+    expect(browser).toContain("getByLabel('Owner sign-in command', { exact: true })");
     expect(browser).toContain('/admin/?oauth_request=');
   });
 });

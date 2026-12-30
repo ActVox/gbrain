@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, type ReactNode } from 'react';
 import { api } from '../api';
-import { Dialog } from '../components/Dialog';
+import { RequestDetails, RequestList, type RequestRow } from '../components/RequestList';
+import { resultKind } from '../lib/format';
 import { startVisibilityPoll } from '../lib/visibility-poll';
 
 interface FeedEvent {
@@ -12,7 +13,7 @@ interface Snapshot {
   at: Date;
 }
 
-export function DashboardPage() {
+export function DashboardPage({ notice }: { notice?: ReactNode } = {}) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [failed, setFailed] = useState(false);
   const [retry, setRetry] = useState(0);
@@ -22,7 +23,7 @@ export function DashboardPage() {
   const everConnected = useRef(false);
   const [filter, setFilter] = useState('all');
   const [query, setQuery] = useState('');
-  const [detail, setDetail] = useState<FeedEvent | null>(null);
+  const [detail, setDetail] = useState<RequestRow | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -60,38 +61,29 @@ export function DashboardPage() {
   }, [retry]);
 
   const sseLabel = sseStatus === 'connected' ? 'Connected' : sseStatus === 'disconnected' ? 'Disconnected' : everConnected.current ? 'Reconnecting' : 'Connecting';
-  const successful = (event: FeedEvent) => ['success', 'success_with_warnings'].includes(event.status);
-  const visible = events.filter(event => (filter === 'all' || (filter === 'success' ? successful(event) : !successful(event)))
+  const visible = events.filter(event => (filter === 'all' || resultKind(event.status) === filter)
     && `${event.agent} ${event.operation}`.toLowerCase().includes(query.trim().toLowerCase()));
-  const timeAgo = (timestamp: string) => {
-    const seconds = Math.max(0, Math.floor((Date.now() - new Date(timestamp).getTime()) / 1000));
-    if (!Number.isFinite(seconds)) return 'Time unavailable';
-    return seconds < 60 ? `${seconds}s ago` : seconds < 3600 ? `${Math.floor(seconds / 60)} min ago` : `${Math.floor(seconds / 3600)}h ago`;
-  };
 
   return <>
-    <header className="dashboard-heading"><div><p className="eyebrow">ACTVOX / TEAM BRAIN</p><h1 className="page-title">Dashboard</h1><p className="muted">Shared memory, agent access and request activity.</p></div><button className="btn btn-secondary" onClick={() => setRetry(value => value + 1)}>Refresh</button></header>
-    <p className="data-freshness" role="status">{failed ? snapshot ? 'Updates unavailable. Showing the last successful snapshot.' : 'Dashboard data unavailable. Retry with Refresh.' : snapshot ? `Updated ${snapshot.at.toLocaleTimeString()} · Refreshes every 30 seconds` : 'Loading dashboard data…'}</p>
-    <div className="metrics dashboard-metrics" aria-label="Brain metrics">
+    <header className="page-head"><h1 className="page-title">Dashboard</h1><div className="page-actions"><button type="button" className="icon-btn" aria-label="Refresh" title="Refresh" onClick={() => setRetry(value => value + 1)}><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round"><path d="M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4" /><path d="M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4" /></svg></button></div></header>
+    {notice}
+    <p className="data-freshness" role="status">{failed ? snapshot ? 'Updates unavailable. Showing the last successful snapshot.' : 'Dashboard data unavailable. Use Refresh to try again.' : snapshot ? `Updated ${snapshot.at.toLocaleTimeString('en-GB')} · Refreshes every 30 seconds` : 'Loading dashboard data…'}</p>
+    <div className="metrics" aria-label="Brain metrics">
       {[
-        ['Registered clients', snapshot?.stats.connected_agents, 'OAuth registrations, not live connections'],
-        ['Requests · last 24h', snapshot?.stats.requests_today, 'Rolling request count'],
-        ['Unexpired access tokens', snapshot?.stats.active_tokens, 'Tokens currently within their lifetime'],
-        ['Errors · last 24h', snapshot?.health.error_rate, 'Share of logged requests'],
+        ['Registered clients', snapshot?.stats.connected_agents, 'Registrations, not live connections'],
+        ['Requests, 24 h', snapshot?.stats.requests_today, 'All agents together'],
+        ['Valid access tokens', snapshot?.stats.active_tokens, snapshot ? `${snapshot.health.expiring_soon} end within 24 hours` : 'Not expired yet'],
+        ['Errors, 24 h', snapshot?.health.error_rate, 'Share of all requests'],
       ].map(([label, value, help]) => <div className="metric" key={label}><div className="metric-label">{label}</div><div className="metric-value">{value ?? '—'}</div><p className="metric-help">{help}</p></div>)}
     </div>
-    <div className="attention-panel"><div><strong>Token health</strong><p className="muted">{snapshot ? `${snapshot.health.expiring_soon} access tokens expire within 24 hours.` : 'Token expiry data is not available yet.'} Machine clients can renew automatically.</p></div><a className="btn btn-secondary" href="#agents">Review agents</a></div>
-    <section aria-labelledby="activity-heading">
-      <div className="activity-heading"><h2 id="activity-heading">Request activity</h2><span role="status" className={`stream-status ${sseStatus === 'connected' ? 'is-connected' : ''}`}>{sseLabel}</span></div>
-      <p className="muted activity-help">Latest 50 received events since this page was opened. <a href="#log">Open the request log</a> for history.</p>
-      <div className="activity-controls"><div className="activity-filters" role="group" aria-label="Filter by result">{[['all', 'All'], ['error', 'Errors'], ['success', 'Successful']].map(([value, label]) => <button className="btn btn-secondary" key={value} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}</div><label className="activity-search">Find a request<input type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder="Agent or operation" /></label></div>
-      <div className="feed" tabIndex={0} role="region" aria-label="Request activity table">
-        {visible.length === 0 ? <div className="feed-empty">{events.length ? 'No matching requests. Clear the search or choose All.' : sseStatus === 'connected' ? 'No events received yet. New requests will appear here.' : 'Activity is unavailable until the connection is restored.'}</div> : <table><caption className="sr-only">Latest received requests, newest first</caption><thead><tr>{['Agent', 'Operation', 'Scopes', 'Duration', 'Result', 'Time', 'Details'].map(label => <th scope="col" key={label}>{label}</th>)}</tr></thead><tbody>{visible.map((event, index) => <tr key={`${event.timestamp}-${index}`}>
-          <td className="mono">{event.agent}</td><td className="mono">{event.operation}</td><td className="muted">{event.scopes.split(',').join(' · ')}</td><td className="mono">{event.latency_ms} ms</td><td><span className={`badge badge-${successful(event) ? 'success' : 'error'}`}>{event.status}</span></td><td className="muted"><time dateTime={event.timestamp}>{timeAgo(event.timestamp)}</time></td><td><button className="btn btn-secondary" aria-label={`Details for ${event.operation} from ${event.agent}`} onClick={() => setDetail(event)}>View</button></td>
-        </tr>)}</tbody></table>}
-      </div>
-      <p className="data-freshness">Showing {visible.length} of {events.length} received events · Newest first</p>
+    <section className="block" aria-labelledby="activity-heading">
+      <div className="activity-heading"><h2 id="activity-heading">Live requests</h2><span role="status" className={`state state-${sseStatus === 'connected' ? 'ok' : 'signed_out'}`}>{sseLabel}</span></div>
+      <p className="muted">Requests since you opened this page. <a href="#log">Open the request log</a> for older ones.</p>
+      <div className="list-tools"><div className="segmented" role="group" aria-label="Filter by result">{[['all', 'All'], ['error', 'Errors'], ['ok', 'Success']].map(([value, label]) => <button type="button" key={value} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}</div>
+        <input type="search" aria-label="Find a request" value={query} onChange={event => setQuery(event.target.value)} placeholder="Agent or operation" /></div>
+      {visible.length === 0 ? <p className="empty">{events.length ? 'No matching requests. Clear the search or choose All.' : sseStatus === 'connected' ? 'No requests yet. New ones appear here.' : 'Live requests are unavailable until the connection is back.'}</p>
+        : <RequestList label="Live requests" onOpen={setDetail} rows={visible.map((event, index) => ({ ...event, key: `${event.timestamp}-${index}`, time: event.timestamp }))} />}
     </section>
-    {detail && <Dialog title="Request details" titleId="request-detail-title" onClose={() => setDetail(null)}><dl className="request-details">{[['Agent', detail.agent], ['Operation', detail.operation], ['Scopes', detail.scopes], ['Duration', `${detail.latency_ms} ms`], ['Result', detail.status], ['Time', detail.timestamp]].map(([label, value]) => <React.Fragment key={label}><dt>{label}</dt><dd className="mono">{value}</dd></React.Fragment>)}</dl><p className="muted">{!successful(detail) ? 'This event does not include an error message. The result alone does not identify the cause.' : 'This request completed successfully.'}</p></Dialog>}
+    {detail && <RequestDetails row={detail} onClose={() => setDetail(null)} />}
   </>;
 }

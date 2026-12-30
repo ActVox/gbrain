@@ -80,6 +80,8 @@ These are intentional and should not be discarded during upstream sync:
 - Schema-pack lookup and extraction watermark fixes.
 - Local/private-brain CLI reliability fixes around PGLite shutdown.
 - Operational-memory ranking policy for ActVox agent retrieval.
+- Owner passkeys (`src/commands/serve-http-passkeys.ts`, `serve-http-passkey-challenges.ts`, `serve-http-webauthn.ts`, `serve-http-client-network.ts`), their reserved config key (`PASSKEYS_CONFIG_PREFIX` in `src/core/config-snapshot.ts`) and the agent connection state (`serve-http-agent-connection.ts`), mounted with small hooks in upstream files.
+- Refresh tokens that outlive access tokens (`refreshLifetimeSeconds` in `src/core/oauth-grants.ts`).
 
 Before deleting a patch, prove it is either upstream-equivalent or no longer used in production. The file-level list with budgets and upstream status is `scripts/actvox/patch-inventory.tsv`.
 

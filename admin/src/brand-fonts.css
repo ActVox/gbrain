@@ -1,3 +1,19 @@
+/* Cabinet Grotesk and Switzer come from our own host, not from this repository: it is public, and the license of the
+   two fonts does not allow to pass the files on. Fontshare changed its stylesheet, so the pinned link showed no font. */
+@font-face {
+  font-family: 'Cabinet Grotesk';
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('https://os.actvox.com/fonts/v1/CabinetGrotesk-Variable.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Switzer';
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('https://os.actvox.com/fonts/v1/Switzer-Variable.woff2') format('woff2');
+}
 @font-face {
   font-family: 'JetBrains Mono';
   font-style: normal;

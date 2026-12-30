@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
+import { Breakable } from './Copy';
 
 // Brand-styled listbox select. The admin ships no native <select>: the browser
 // draws its own grey popup, which breaks the ActVox theme (owner rule, 2026-12-01).
@@ -73,7 +74,7 @@ export function Select({ id, value, onChange, options, disabled, ariaLabel, plac
     if (moves[event.key]) { event.preventDefault(); setActive(moves[event.key]()); return; }
     if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); pick(active); return; }
     if (event.key === 'Escape') { event.preventDefault(); close(); return; }
-    if (event.key === 'Tab') { setOpen(false); return; }
+    if (event.key === 'Tab') { close(); return; } // Tab then moves on from the button.
     if (event.key.length === 1 && /\S/.test(event.key)) { const index = typeahead(event.key); if (index >= 0) setActive(index); }
   };
 
@@ -81,16 +82,17 @@ export function Select({ id, value, onChange, options, disabled, ariaLabel, plac
     <button ref={button} id={buttonId} type="button" className="gb-select-trigger" disabled={disabled} data-value={value}
       aria-haspopup="listbox" aria-expanded={open} aria-controls={listId} aria-label={ariaLabel}
       onClick={() => (open ? close() : show())} onKeyDown={onButtonKey}>
-      <span className={current ? 'gb-select-value' : 'gb-select-value gb-select-placeholder'}>{current?.label ?? placeholder ?? 'Choose…'}</span>
+      <span className={current ? 'gb-select-value' : 'gb-select-value gb-select-placeholder'}><Breakable text={current?.label ?? placeholder ?? 'Choose…'} /></span>
       <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12"><path d="M2.5 4.5 6 8l3.5-3.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>
     </button>
+    {open && <div className="gb-select-backdrop" onClick={close} />}
     {open && <ul ref={list} id={listId} role="listbox" tabIndex={-1} className="gb-select-list"
       aria-labelledby={ariaLabel ? undefined : buttonId} aria-label={ariaLabel}
       aria-activedescendant={`${listId}-${active}`} onKeyDown={onListKey}>
       {options.map((option, index) => <li key={`${option.value}-${index}`} id={`${listId}-${index}`} data-index={index} data-value={option.value} role="option"
         aria-selected={option.value === value} className={`gb-select-option${index === active ? ' is-active' : ''}`}
         onPointerMove={() => setActive(index)} onClick={() => pick(index)}>
-        <span>{option.label}</span>
+        <span><Breakable text={option.label} /></span>
         {option.value === value && <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12"><path d="M2.5 6.2 5 8.5l4.5-5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" /></svg>}
       </li>)}
     </ul>}

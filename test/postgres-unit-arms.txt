@@ -50,6 +50,9 @@ test/access-who-can-read-owner-only.test.ts
 test/access-writes.test.ts
 test/action-ledger.test.ts
 test/activation-unbound-rooted-6449.test.ts
+test/actvox-admin-passkeys.test.ts
+test/actvox-agent-connection.test.ts
+test/actvox-refresh-lifetime.test.ts
 test/adopt-local-edit.test.ts
 test/agent-noise-scrubber-extraction.test.ts
 test/agent-policy.test.ts

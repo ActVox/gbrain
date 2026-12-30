@@ -355,6 +355,7 @@ test/schema-pack-unify-types-handler.test.ts	#1575 unify-types worker dry-run de
 test/schema-pack/suggest.test.ts	runSuggest — source-text contract (structural)	1	readFileSync
 test/scripts/actvox-check-delta.test.ts	fork-delta ratchet	6	readFileSync
 test/scripts/actvox-create-upstream-pr.test.ts	create-upstream-pr.sh integrates in an isolated worktree	4	readFileSync
+test/scripts/actvox-resolve-upstream-merge.test.ts	package pins are floors	4	readFileSync
 test/scripts/actvox-resolve-upstream-merge.test.ts	resolveMerge on a real conflicted merge	1	readFileSync
 test/scripts/build-lookup-table.test.ts	build-lookup-table	2	readFileSync
 test/scripts/build-schema-migrations.test.ts	generator diagnostics (FAIL/Why/Fix/See)	9	exec-scan

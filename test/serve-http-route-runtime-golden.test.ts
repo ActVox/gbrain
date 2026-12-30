@@ -163,6 +163,8 @@ const AST_TO_RUNTIME: Array<[RegExp, string]> = [
   [/^cors\(/, 'corsMiddleware'],
   [/^requireAdmin$/, 'requireAdmin'],
   [/^requireLoopback$/, 'requireLoopback'],
+  [/^(passkeyJson|signInJson)$/, 'passkeyBody'],
+  [/^passkeyLimits\.(total|failures)$/, 'rateLimit'],
   [/^(ccRateLimiter|adminLimits\.(total|failures|consent)|ingestRateLimiter|githubWebhookLimiter)$/, 'rateLimit'],
   [/^authRouter$/, 'router'],
   [/^mcpForegroundMiddleware$/, 'mcpForegroundMiddleware'],
