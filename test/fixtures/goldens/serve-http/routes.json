@@ -194,8 +194,8 @@
     {
       "handlers": [
         "passkeyLimits.total",
-        "passkeyLimits.failures",
         "signInJson",
+        "passkeyLimits.failures",
         "<inline>"
       ],
       "method": "post",

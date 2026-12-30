@@ -311,7 +311,8 @@ export function mountAdminPasskeys(app: Express, ctx: ServeHttpContext, options:
     });
   });
 
-  app.post('/admin/passkeys/login/verify', passkeyLimits.total, passkeyLimits.failures, signInJson, async (req, res) => {
+  // A request with a wrong origin or body stops before the failure count, so it cannot use up the tries of the owner.
+  app.post('/admin/passkeys/login/verify', passkeyLimits.total, signInJson, passkeyLimits.failures, async (req, res) => {
     let passkey: StoredPasskey;
     try {
       passkey = await verifySignIn(req.body as AuthenticationResponseJSON);

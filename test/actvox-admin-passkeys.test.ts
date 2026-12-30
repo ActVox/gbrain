@@ -486,6 +486,15 @@ for (const kind of testBackends()) {
       expect(statuses).toEqual([...Array<number>(10).fill(401), 429]);
     });
 
+    test('requests with a wrong origin do not use up the failed tries of the owner on the same network', async () => {
+      const device = new SoftwareAuthenticator(RP, ORIGIN);
+      await add(device);
+      const from = '198.51.100.12';
+      for (let i = 0; i < 12; i++) expect((await post('/admin/passkeys/login/verify', {}, { from, headers: { Origin: 'https://evil.example' } })).status).toBe(401);
+      const options = await post('/admin/passkeys/login/options', {}, { from });
+      expect((await post('/admin/passkeys/login/verify', device.get(options.json as never), { from })).status).toBe(200);
+    });
+
     test('a flood of option requests never pushes out the owner, and one IPv6 network has one allowance', async () => {
       const device = new SoftwareAuthenticator(RP, ORIGIN);
       await add(device);

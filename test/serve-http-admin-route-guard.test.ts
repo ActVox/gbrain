@@ -145,7 +145,7 @@ const ALLOWLIST: AllowlistEntry[] = [
   // ActVox passkeys: whether a passkey sign-in can be offered, and the sign-in itself, which authenticates BY the signed WebAuthn answer.
   { method: 'get', path: '/admin/passkeys/status', count: 1, mustCarry: 'passkeyLimits.total', rationale: 'public passkey availability' },
   { method: 'post', path: '/admin/passkeys/login/options', count: 1, mustCarry: 'passkeyLimits.total, passkeyJson', rationale: 'passkey sign-in challenge' },
-  { method: 'post', path: '/admin/passkeys/login/verify', count: 1, mustCarry: 'passkeyLimits.total, passkeyLimits.failures, signInJson', rationale: 'passkey-gated sign-in' },
+  { method: 'post', path: '/admin/passkeys/login/verify', count: 1, mustCarry: 'passkeyLimits.total, signInJson, passkeyLimits.failures', rationale: 'passkey-gated sign-in' },
   // Static SPA asset mount (dev admin/dist arm): serves the public JS/CSS/HTML bundle; data access is via the guarded /admin/api/* routes.
   { method: 'use', path: '/admin', count: 1, mustCarry: 'express.static', rationale: 'static SPA asset mount' },
   // Bare /admin -> /admin/ redirect (embedded-binary arm): serves no data, only a redirect.
