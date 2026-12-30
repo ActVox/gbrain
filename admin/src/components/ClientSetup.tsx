@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { api } from '../api';
 import type { GrantCatalog } from './ClientGrant';
 import { Select } from './Select';
+import { CopyValue } from './Copy';
 
 export interface SetupArtifact {
   kind: 'oauth-client-setup' | 'machine-client-setup'; version: 1;
@@ -64,15 +65,15 @@ export function ClientSetup({ clientId, grantTypes, revoked = false, grantRevisi
       </>}
       {setup && <>
         <dl className="oauth-consent-details" style={{ marginTop: 16 }}>
-          <dt>MCP URL</dt><dd><code>{setup.mcp_url}</code></dd>
+          <dt>MCP URL</dt><dd><CopyValue text={setup.mcp_url} label="Copy MCP URL" /></dd>
           <dt>OAuth issuer</dt><dd><code>{setup.issuer_url}</code></dd>
-          <dt>Client ID</dt><dd><code>{setup.client.client_id}</code></dd>
-          <dt>Scopes</dt><dd>{setup.scopes.join(' ') || 'None'}</dd>
+          <dt>Client ID</dt><dd><CopyValue text={setup.client.client_id} label="Copy client ID for setup" /></dd>
+          <dt>Permissions</dt><dd>{setup.scopes.join(' ') || 'None'}</dd>
           <dt>Authentication</dt><dd>{setup.client.token_endpoint_auth_method === 'none' ? 'Public client — PKCE, no client secret' : setup.client.token_endpoint_auth_method}</dd>
           {setup.flow === 'authorization-code' && <><dt>Redirect URIs</dt><dd>{setup.client.redirect_uris.map(uri => <div key={uri}><code>{uri}</code></div>)}</dd></>}
         </dl>
         <ol>{instructions.map((instruction, index) => <li key={index} style={{ marginBottom: 8, overflowWrap: 'anywhere' }}>{instruction}</li>)}</ol>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 16 }}>
+        <div className="button-row">
           <button type="button" className="btn btn-secondary" onClick={() => {
             void navigator.clipboard.writeText(instructions.join('\n')).then(() => setCopied(true)).catch(() => setError('Clipboard unavailable. Select and copy the instructions above.'));
           }}>{copied ? 'Instructions copied' : 'Copy setup instructions'}</button>
@@ -83,7 +84,7 @@ export function ClientSetup({ clientId, grantTypes, revoked = false, grantRevisi
       {!flow && <p role="status">This client supports both flows. Choose one before requesting setup instructions.</p>}
       {flow && !setup && !error && <p role="status">Loading setup instructions…</p>}
       {delivered && <p role="status">Setup file delivered to your browser. Harness verification is still required.</p>}
-      {error && <p role="alert" style={{ color: 'var(--error)' }}>{error} <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => setRefresh(value => value + 1)}>Retry setup</button></p>}
+      {error && <p role="alert" className="error-text">{error} <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => setRefresh(value => value + 1)}>Try again</button></p>}
     </>}
   </section>;
 }

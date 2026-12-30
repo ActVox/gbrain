@@ -8,7 +8,7 @@ import { publicHarnessMetadata } from '../core/harness/registry.ts';
 import type { GBrainOAuthProvider } from '../core/oauth-provider.ts';
 import { writeSurfaceChangeAudit } from '../core/surface-audit.ts';
 
-export const GRANT_TOKEN_IMPLICATIONS = 'Client credentials stay unchanged. Source, path, operation, and delegation restrictions apply immediately. Existing tokens keep their original scope ceiling and expiration; newly added scopes require a new token. Refresh cannot add scopes. TTL changes apply to future tokens.';
+export const GRANT_TOKEN_IMPLICATIONS = 'Client credentials stay unchanged. Source, path, operation, and delegation restrictions apply immediately. Existing tokens keep their original permissions and expiration; newly added permissions require a new token. Refresh cannot add permissions. TTL changes apply to future tokens.';
 
 /** HTTP input validation is deliberately separate from canonical grant validation:
  * malformed JSON must produce a 400 before any transaction or credential exists. */

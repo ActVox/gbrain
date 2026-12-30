@@ -7,9 +7,10 @@ import { createServer, type AddressInfo } from 'node:net';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-interface BrainFixture { url: string; ownerToken: string; loginLink: (oauthRequest?: string) => Promise<string> }
-export const test = base.extend<{}, { brain: BrainFixture }>({
-  brain: [async ({}, use) => {
+export interface BrainFixture { url: string; ownerToken: string; loginLink: (oauthRequest?: string) => Promise<string> }
+export const test = base.extend<{}, { brain: BrainFixture; brainHost: string }>({
+  brainHost: ['127.0.0.1', { option: true, scope: 'worker' }],
+  brain: [async ({ brainHost }, use) => {
     // macOS exposes TMPDIR through /var -> /private/var. Production credential
     // delivery rejects symlink ancestors; use the actual isolated fixture path.
     const directory = await realpath(await mkdtemp(join(tmpdir(), 'gbrain-admin-browser-')));
@@ -17,7 +18,7 @@ export const test = base.extend<{}, { brain: BrainFixture }>({
     await new Promise<void>(resolve => listener.listen(0, '127.0.0.1', resolve));
     const port = (listener.address() as AddressInfo).port;
     await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
-    const url = `http://127.0.0.1:${port}`;
+    const url = `http://${brainHost}:${port}`;
     const ownerToken = `browser-fixture-${randomBytes(24).toString('hex')}`;
     // Deliberate small environment: no provider keys, operator config, DB URL,
     // source routing, or file-backed production brain can enter this process.

@@ -251,13 +251,16 @@ export function requestSnapshotRead<T>(engine: object, key: string, load: () => 
   return read;
 }
 
+/** ActVox fork: the owner passkeys (commands/serve-http-passkeys.ts). Only an owner session writes them; everybody may remove them. */
+export const PASSKEYS_CONFIG_PREFIX = 'admin.passkeys.';
+
 /**
  * L1 agent policy: config keys only an owner-confirmed path writes (the policy approvals and
  * C2's standing-rule confirmations). Both engines' setConfig and unsetConfig refuse them outside
  * withReservedConfigWrite, which src/core/policy/authority.ts enters carrying the owner's proof, and
  * copyMigrationConfig enters to copy the rows a brain already holds, unchanged, to its new engine.
  */
-export const RESERVED_CONFIG_PREFIXES = ['policy.approved.', 'policy.enforcement', 'policy.approval.', 'policy.tool_map', 'ledger.dispatched.', 'rules.confirmed.'] as const;
+export const RESERVED_CONFIG_PREFIXES = ['policy.approved.', 'policy.enforcement', 'policy.approval.', 'policy.tool_map', 'ledger.dispatched.', 'rules.confirmed.', PASSKEYS_CONFIG_PREFIX] as const;
 const reservedWriteScope = new AsyncLocalStorage<true | readonly string[]>();
 
 /** Run fn with reserved writes allowed: every reserved key, or with `only`, just the keys under those prefixes. */
@@ -271,7 +274,8 @@ export function reservedConfigWriteRefused(key: string): boolean {
   return scope !== true && !(Array.isArray(scope) && scope.some(prefix => key.startsWith(prefix)));
 }
 
-export function assertReservedConfigWrite(key: string): void {
-  if (!reservedConfigWriteRefused(key)) return;
+export function assertReservedConfigWrite(key: string, removes = false): void {
+  if (!reservedConfigWriteRefused(key) || (removes && key.startsWith(PASSKEYS_CONFIG_PREFIX))) return;
+  if (key.startsWith(PASSKEYS_CONFIG_PREFIX)) throw Object.assign(new Error(`${key} is reserved: only an owner session of the dashboard writes it, so nothing was changed.`), { name: 'ReservedConfigKeyError', code: 'policy_approval_reserved' });
   throw Object.assign(new Error(`${key} is reserved: only an owner-confirmed gbrain policy command writes it, so nothing was changed.`), { name: 'ReservedConfigKeyError', code: 'policy_approval_reserved' });
 }

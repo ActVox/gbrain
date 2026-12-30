@@ -64,6 +64,16 @@ describe('package pins are floors', () => {
     expect(out.overrides).toEqual({ '@hono/node-server': '^2.0.10', 'fast-xml-parser': '^5.11.0' });
   });
 
+  test('a fork-only dependency survives an integration whose package.json does not have it', () => {
+    const current = JSON.parse(read('package.json')) as { dependencies: Record<string, string> };
+    const committed = JSON.parse(read('scripts/actvox/package-pins.json')) as Record<string, Record<string, string>>;
+    const forkOnly = ['@simplewebauthn/server', 'reflect-metadata'];
+    for (const library of forkOnly) expect(current.dependencies[library]).toBe(committed.dependencies[library]!);
+    const upstreamDeps = Object.fromEntries(Object.entries(current.dependencies).filter(([name]) => !forkOnly.includes(name)));
+    const merged = JSON.parse(applyPackagePins(JSON.stringify({ ...current, dependencies: upstreamDeps }, null, 2), committed));
+    expect(merged.dependencies).toEqual(current.dependencies);
+  });
+
   test('leaves upstream formatting outside the pinned lines untouched', () => {
     const out = applyPackagePins(upstream, { dependencies: { marked: '^18.0.5' } });
     expect(out).toBe(upstream.replace('"marked": "^18.0.2"', '"marked": "^18.0.5"'));

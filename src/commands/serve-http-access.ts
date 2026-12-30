@@ -263,7 +263,7 @@ async function answer(res: Response, mutation: boolean, run: () => Promise<Recor
 }
 
 /** One audit row per applied change, in the request log like a surface change; fail-open, as there. */
-async function audit(engine: BrainEngine, action: string, detail: Record<string, unknown>): Promise<void> {
+export async function audit(engine: BrainEngine, action: string, detail: Record<string, unknown>): Promise<void> {
   try {
     await executeRawJsonb(engine, `INSERT INTO mcp_request_log (token_name, agent_name, operation, latency_ms, status, params) VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
       ['admin-api', 'admin-api', 'access_admin', 0, 'success'], [{ actor: 'admin-api', action, ...detail }]);

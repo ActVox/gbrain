@@ -14,7 +14,7 @@ import { userInfo } from 'node:os';
 import type { Action } from '../agent-output.ts';
 import { ownerWriteAgentMarker, promptLineStderr } from '../interaction.ts';
 import { opError, type OperationError } from '../ops/contract.ts';
-import { reservedConfigWriteRefused, withReservedConfigWrite } from '../config-snapshot.ts';
+import { PASSKEYS_CONFIG_PREFIX, reservedConfigWriteRefused, withReservedConfigWrite } from '../config-snapshot.ts';
 
 export const POLICY_APPROVAL_PREFIX = 'policy.approved.';
 /** The owner-confirmed enforcement mode (enforcement.ts). */
@@ -51,6 +51,11 @@ const proofScope = new AsyncLocalStorage<OwnerProof>();
 export function assertConfigKeyWritable(key: string): void {
   const proof = proofScope.getStore();
   if (proof?.method === 'narrowing_only' ? key.startsWith(POLICY_APPROVAL_PREFIX) : (proof || !reservedConfigWriteRefused(key))) return;
+  if (key.startsWith(PASSKEYS_CONFIG_PREFIX)) {
+    throw opError('policy_approval_reserved', `${key} holds the passkeys that open the owner dashboard. Only an owner session writes it, so nothing was changed.`,
+      `Add or remove a passkey on the Sign-in page of the dashboard. To remove all passkeys, run gbrain config unset ${key} on the brain host.`,
+      { fix: { argv: ['gbrain', 'config', 'get', key], consent: [], actor: 'agent', requires_exclusive: false, why: 'Shows the stored passkeys; a change needs an owner session.' } });
+  }
   throw opError('policy_approval_reserved', `${key} is written only by an owner-confirmed policy command, so nothing was changed.`,
     key.startsWith(POLICY_APPROVAL_PREFIX)
       ? 'Approve a policy change with gbrain policy accept <revision>, run by the owner in their own terminal.'

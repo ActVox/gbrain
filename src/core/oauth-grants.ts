@@ -117,6 +117,14 @@ export class OAuthConsentError extends Error {
  * replay of a rotated token revokes the whole sign-in family (RFC 9700 §4.14.2).
  */
 export const REFRESH_REUSE_GRACE_MS = 60_000;
+/**
+ * A refresh token must outlive the access token issued with it, or a client that renews only after the access token
+ * ended can never renew. It lives the configured lifetime or twice the access lifetime, whichever is longer. The access
+ * lifetime is capped at 90 days (TOKEN_TTL_MAX_SECONDS), so a refresh token lives at most 180 days.
+ */
+export function refreshLifetimeSeconds(accessTtl: number, configured: number): number {
+  return Math.min(Math.max(configured, 2 * accessTtl), 2 * TOKEN_TTL_MAX_SECONDS);
+}
 const FAMILY_REVOKED = Symbol('refresh-family-revoked');
 const GCM_TAG_BYTES = 16;
 interface SealedPair { tokens: OAuthTokens; resource: string | null; accessExpiresAt: number }
@@ -504,7 +512,7 @@ export class OAuthGrants {
     const result: OAuthTokens = { access_token: access, token_type: 'bearer', expires_in: ttl, scope: scopes.join(' ') };
     if (refresh) {
       const token = generateToken('gbrain_rt_');
-      await insert(token, 'refresh', now + this.options.refreshTtl);
+      await insert(token, 'refresh', now + refreshLifetimeSeconds(ttl, this.options.refreshTtl));
       result.refresh_token = token;
     }
     return result;

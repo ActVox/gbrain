@@ -21,6 +21,7 @@ import { mountAdminRegistration } from './serve-http-registration.ts';
 import { parseAdminGrantRequest, grantHttpStatus, GRANT_TOKEN_IMPLICATIONS, mountAdminGrantDiscovery, mountAdminGrantEdits } from './serve-http-grants.ts';
 import { mountAdminAccess, mountAdminMemoryProposals, mountAdminPolicy } from './serve-http-access.ts';
 import { mountAdminUsage } from './serve-http-usage.ts';
+import { agentConnection } from './serve-http-agent-connection.ts';
 import { probeHealth } from './serve-http-metrics.ts';
 import type { ServeHttpContext } from './serve-http.ts';
 
@@ -261,8 +262,11 @@ function mountAdminOverviewApi(app: Express, ctx: ServeHttpContext): void {
           c.grant_types, c.scope, c.source_id, c.federated_read,
           c.created_at, c.token_ttl,
           CASE WHEN c.deleted_at IS NOT NULL THEN 'revoked' ELSE 'active' END as status,
-          (SELECT count(*)::int FROM mcp_request_log WHERE token_name = c.client_id AND created_at > now() - interval '24 hours') as requests_today
-        FROM oauth_clients c ORDER BY c.created_at DESC
+          (SELECT count(*)::int FROM mcp_request_log WHERE token_name = c.client_id AND created_at > now() - interval '24 hours') as requests_today,
+          t.token_ends_at
+        FROM oauth_clients c
+        LEFT JOIN (SELECT client_id, max(expires_at) AS token_ends_at FROM oauth_tokens WHERE expires_at > ${Math.floor(Date.now() / 1000)} GROUP BY client_id) t ON t.client_id = c.client_id
+        ORDER BY c.created_at DESC
       `;
       const legacyKeys = await sql`
         SELECT a.id, a.name, 'api_key' as auth_type,
@@ -277,9 +281,14 @@ function mountAdminOverviewApi(app: Express, ctx: ServeHttpContext): void {
       // #6770: lifetime totals = rows still in the log + the pruned tally (mcp-request-log-retention.ts).
       const lifetime = await lifetimeUsage(engine, [...oauthClients.map(c => String(c.id)), ...legacyKeys.map(k => String(k.name))]);
       res.json([
-        ...oauthClients.map(c => ({ ...c, last_used_at: lifetime.get(String(c.id))?.last_used_at ?? null, total_requests: lifetime.get(String(c.id))?.requests ?? 0 })),
+        ...oauthClients.map(({ token_ends_at, ...c }) => {
+          const use = lifetime.get(String(c.id));
+          return { ...c, last_used_at: use?.last_used_at ?? null, total_requests: use?.requests ?? 0,
+            ...agentConnection({ revoked: c.status === 'revoked', grantTypes: c.grant_types, tokenEndsAt: token_ends_at, requests: use?.requests ?? 0, lastUsedAt: use?.last_used_at }) };
+        }),
         ...legacyKeys.map(({ scopes, ...key }) => ({
           ...key,
+          ...agentConnection({ revoked: key.status === 'revoked', grantTypes: null, tokenEndsAt: null, requests: lifetime.get(String(key.name))?.requests ?? 0, lastUsedAt: key.last_used_at ?? lifetime.get(String(key.name))?.last_used_at }),
           total_requests: lifetime.get(String(key.name))?.requests ?? 0,
           // The SAME normalizer the verify path uses — the dashboard must
           // never display a grant the serve doesn't enforce (NULL =

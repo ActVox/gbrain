@@ -30,6 +30,7 @@ import type { OAuthTokenVerifier } from '@modelcontextprotocol/sdk/server/auth/p
 import { createAdminLimiters } from './serve-http-admin-limits.ts';
 import { mountOAuth, mountOAuthConsent, mountOwnerLoginLinks } from './serve-http-oauth.ts';
 import { createRequireAdmin, mountAdminApi, mountAdminLogin } from './serve-http-admin-api.ts';
+import { AdminSessionMap, mountAdminPasskeys } from './serve-http-passkeys.ts';
 import { mountSpa } from './serve-http-spa.ts';
 import { mountMcp } from './serve-http-mcp.ts';
 import { createWebhookLimiters, mountWebhooks } from './serve-http-webhooks.ts';
@@ -736,7 +737,7 @@ export async function buildServeHttpApp(app: express.Express, engine: BrainEngin
     forcePrint: options.printAdminToken === true,
     isTty: process.stderr.isTTY === true,
   });
-  const adminSessions = new Map<string, number>(); // sessionId → expiresAt
+  const adminSessions = new AdminSessionMap(); // sessionId → expiresAt
 
   // SSE clients for live activity feed
   const sseClients = new Set<express.Response>();
@@ -839,6 +840,7 @@ export async function buildServeHttpApp(app: express.Express, engine: BrainEngin
   mountOAuth(app, ctx);
   mountHealth(app, ctx);
   mountAdminLogin(app, ctx);
+  mountAdminPasskeys(app, ctx);
   mountOwnerLoginLinks(app, ctx);
   mountOAuthConsent(app, oauthProvider, requireAdmin, adminLimits.consent);
   mountMetrics(app, ctx);

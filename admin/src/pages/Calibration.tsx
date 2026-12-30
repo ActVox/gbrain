@@ -12,8 +12,10 @@
  * caller-controlled strings + requireAdmin middleware on the endpoint.
  */
 
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { api } from '../api';
+import { Chart } from '../components/Chart';
+import { CodeBlock } from '../components/Copy';
 
 interface CalibrationProfileSummary {
   holder: string;
@@ -31,61 +33,14 @@ interface CalibrationProfileSummary {
   voice_gate_attempts: number;
 }
 
-interface ChartSvgProps {
-  type: string;
-  ariaLabel: string;
-}
-
-function TrustedSVG({ markup }: { markup: string }) {
-  return (
-    <div
-      style={{ width: '100%', overflow: 'auto' }}
-      // Server-rendered SVG (image/svg+xml) gated by requireAdmin middleware.
-      // All caller-controlled strings pass through escapeXml() server-side.
-      dangerouslySetInnerHTML={{ __html: markup }}
-    />
-  );
-}
-
-function ChartSvg({ type, ariaLabel }: ChartSvgProps) {
-  const [markup, setMarkup] = useState<string>('');
-  const [error, setError] = useState<string>('');
-
-  useEffect(() => {
-    let cancelled = false;
-    api
-      .calibrationChart(type)
-      .then(svg => {
-        if (!cancelled) setMarkup(svg);
-      })
-      .catch(err => {
-        if (!cancelled) setError(err.message ?? 'fetch failed');
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [type]);
-
-  if (error) {
-    return (
-      <div style={{ padding: 16, color: 'var(--error)' }} role="alert">
-        {ariaLabel}: {error}
-      </div>
-    );
-  }
-  if (!markup) {
-    return <div style={{ padding: 16, color: 'var(--text-muted)' }}>{ariaLabel} loading...</div>;
-  }
-  return <TrustedSVG markup={markup} />;
-}
-
 export function CalibrationPage() {
   const [profile, setProfile] = useState<CalibrationProfileSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>('');
 
-  useEffect(() => {
-    api
+  const load = () => {
+    setLoading(true); setError('');
+    void api
       .calibrationProfile()
       .then(p => {
         setProfile(p);
@@ -95,80 +50,41 @@ export function CalibrationPage() {
         setError(err.message ?? 'fetch failed');
         setLoading(false);
       });
-  }, []);
+  };
+  useEffect(load, []);
 
-  if (loading) {
-    return <div style={{ padding: 24, color: 'var(--text-secondary)' }}>Loading calibration profile…</div>;
-  }
-  if (error) {
-    return (
-      <div style={{ padding: 24, color: 'var(--error)' }} role="alert">
-        Could not load calibration profile: {error}
-      </div>
-    );
-  }
-  if (!profile) {
-    return (
-      <div style={{ padding: 24, maxWidth: 700 }}>
-        <h1 style={{ marginBottom: 16 }}>Calibration</h1>
-        <p style={{ color: 'var(--text-secondary)' }}>
-          No calibration profile yet. Builds after 5+ resolved takes.
-        </p>
-        <pre
-          style={{
-            background: 'var(--bg-secondary)',
-            padding: 12,
-            borderRadius: 4,
-            color: 'var(--text-primary)',
-            marginTop: 12,
-            fontFamily: 'var(--font-mono)',
-          }}
-        >
-          gbrain dream --phase calibration_profile
-        </pre>
-      </div>
-    );
-  }
-
-  const generated = new Date(profile.generated_at);
-  const generatedAgo = Math.floor((Date.now() - generated.getTime()) / (1000 * 60 * 60 * 24));
-
+  const days = profile ? Math.floor((Date.now() - new Date(profile.generated_at).getTime()) / 86_400_000) : 0;
   return (
-    <div style={{ padding: 32, maxWidth: 720 }}>
-      <h1 style={{ marginBottom: 8 }}>Calibration</h1>
-      <div style={{ color: 'var(--text-muted)', fontSize: 13, marginBottom: 24 }}>
-        Holder: {profile.holder}
-        {' · '}
-        Updated {generatedAgo === 0 ? 'today' : `${generatedAgo}d ago`}
-        {profile.published && ' · published'}
-        {profile.grade_completion < 0.9 && ` · ~${Math.round(profile.grade_completion * 100)}% graded`}
-        {!profile.voice_gate_passed && ' · voice gate fell back to template'}
-      </div>
-
-      <section style={{ marginBottom: 32 }}>
-        <ChartSvg type="brier-trend" ariaLabel="Brier trend" />
-      </section>
-
-      <section style={{ marginBottom: 32 }}>
-        <h2 style={{ fontSize: 14, color: 'var(--text-secondary)', marginBottom: 12, fontWeight: 400 }}>
-          Pattern statements
-        </h2>
-        <ChartSvg type="pattern-statements" ariaLabel="Pattern statements" />
-      </section>
-
-      <section style={{ marginBottom: 32 }}>
-        <ChartSvg type="domain-bars" ariaLabel="Per-domain accuracy" />
-      </section>
-
-      <section style={{ marginBottom: 32 }}>
-        <ChartSvg type="abandoned-threads" ariaLabel="Abandoned threads" />
-      </section>
-
-      {profile.active_bias_tags.length > 0 && (
-        <section style={{ marginBottom: 32, color: 'var(--text-muted)', fontSize: 13 }}>
-          Active bias tags: {profile.active_bias_tags.join(', ')}
+    <div className="narrow">
+      <header className="page-head"><h1 className="page-title">Calibration</h1></header>
+      {loading && <p role="status" className="muted">Loading calibration profile…</p>}
+      {error && <p role="alert" className="error-text">Could not load the calibration profile. {error} <button type="button" className="btn btn-secondary" onClick={load}>Try again</button></p>}
+      {!loading && !error && !profile && <>
+        <p className="muted">No calibration profile yet. It needs at least 5 resolved takes. Then run this command on the brain host:</p>
+        <CodeBlock text="gbrain dream --phase calibration_profile" label="Copy command" />
+      </>}
+      {profile && <>
+        <p className="data-freshness">
+          {profile.holder} · Updated {days === 0 ? 'today' : days === 1 ? '1 day ago' : `${days} days ago`}
+          {profile.published && ' · Published'}
+          {profile.grade_completion < 0.9 && ` · ${Math.round(profile.grade_completion * 100)}% graded`}
+          {!profile.voice_gate_passed && ' · Text from the template'}
+        </p>
+        <div className="metrics metrics-three" aria-label="Calibration numbers">
+          {[
+            ['Brier score', profile.brier === null ? '—' : profile.brier.toFixed(2), 'Lower is better'],
+            ['Accuracy', profile.accuracy === null ? '—' : `${Math.round(profile.accuracy * 100)}%`, 'Of the resolved takes'],
+            ['Resolved takes', profile.total_resolved, 'In this profile'],
+          ].map(([label, value, help]) => <div className="metric" key={label}><div className="metric-label">{label}</div><div className="metric-value">{value}</div><p className="metric-help">{help}</p></div>)}
+        </div>
+        <section className="block"><h2>Brier score over time</h2><Chart type="brier-trend" label="Brier score over time" /></section>
+        <section className="block"><h2>Patterns</h2>
+          {profile.pattern_statements.length ? <ul className="rows">{profile.pattern_statements.map(text => <li key={text} className="row">{text}</li>)}</ul> : <p className="empty">No active patterns yet.</p>}
+          {profile.active_bias_tags.length > 0 && <p className="muted">Active bias tags: {profile.active_bias_tags.join(', ')}</p>}
         </section>
-      )}
+        <section className="block"><h2>Accuracy by domain</h2><Chart type="domain-bars" label="Accuracy by domain" /></section>
+        <section className="block"><h2>Takes without a review</h2><Chart type="abandoned-threads" label="Takes without a review" asList /></section>
+      </>}
     </div>
   );
 }

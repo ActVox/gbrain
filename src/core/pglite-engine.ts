@@ -3186,7 +3186,7 @@ export class PGLiteEngine implements BrainEngine {
   }
 
   async unsetConfig(key: string): Promise<number> {
-    assertReservedConfigWrite(key);
+    assertReservedConfigWrite(key, true);
     const { affectedRows } = await this.db.query(
       'DELETE FROM config WHERE key = $1',
       [key],

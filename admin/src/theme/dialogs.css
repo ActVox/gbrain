@@ -1,0 +1,48 @@
+/* A dialog, and a panel at the side. On a phone both come from the bottom. */
+body:has(.modal-overlay, .drawer-overlay) { overflow: hidden; }
+.modal-overlay, .drawer-overlay { z-index: 100; background: var(--scrim); }
+.modal, .drawer { display: flex; flex-direction: column; padding: 0; background: var(--bg-primary); color: var(--text-primary); }
+.modal { overflow: hidden; width: min(680px, calc(100vw - 48px)); min-width: 0; max-width: none; max-height: calc(100dvh - 48px); border-radius: 16px; box-shadow: var(--shadow); }
+.modal-small { width: min(440px, calc(100vw - 48px)); }
+.drawer { overflow: hidden; width: min(640px, calc(100vw - 48px)); padding-right: var(--safe-right); border-left: 1px solid var(--border); }
+.dialog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 18px 16px 10px 24px; }
+.modal-title { min-width: 0; padding-top: 5px; font-size: 20px; overflow-wrap: anywhere; }
+/* position: relative keeps the hidden labels inside the scrolling part. Without it they make the panel itself scroll. */
+.dialog-body { position: relative; flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 2px 24px 24px; }
+.dialog-body > p, .dialog-body section > p, .dialog-body form > p { margin-bottom: 12px; }
+.dialog-body ol, .dialog-body ul:not(.rows, .gb-select-list) { margin: 16px 0; padding-left: 22px; }
+.dialog-actions { position: sticky; z-index: 2; bottom: -24px; display: flex; justify-content: flex-end; gap: 8px; margin: 16px -24px -24px; padding: 12px 24px 20px; background: var(--bg-primary); }
+/* Room for the action row, which covers the end of the scrolling part. */
+.question { scroll-margin: 12px 0; }
+.form-answer { display: block; scroll-margin: 12px 0 96px; }
+.dialog-body p.form-answer { margin: 8px 0 12px; }
+.state-note { margin-bottom: 12px; font-size: 15px; }
+.state-note p { margin-top: 4px; color: var(--text-secondary); }
+.review-table th { padding: 10px 12px 10px 0; font-size: 13px; font-weight: 500; letter-spacing: 0; text-transform: none; color: var(--text-muted); vertical-align: top; }
+.review-table td { padding: 10px 12px 10px 0; border: 0; font-size: 14px; overflow-wrap: break-word; vertical-align: top; }
+.review-table summary { min-height: 0; font-weight: 400; }
+.review-table tbody tr { border-top: 1px solid var(--border); }
+.dialog-body form > div > h3, .dialog-body form h3 { margin: 20px 0 8px; }
+@keyframes sheet-in { from { transform: translateY(24px); opacity: 0; } }
+
+@media (max-width: 768px), (max-height: 500px) and (pointer: coarse) {
+  .modal-overlay { align-items: flex-end; bottom: var(--keyboard); }
+  .modal, .modal-small { width: 100%; max-width: 640px; max-height: calc(100dvh - var(--safe-top) - 24px - var(--keyboard)); border-radius: 20px 20px 0 0; animation: sheet-in .2s ease-out; }
+  .drawer { inset: 0; width: 100%; bottom: var(--keyboard); padding: var(--safe-top) var(--safe-right) 0 var(--safe-left); border: 0; animation: sheet-in .2s ease-out; }
+  .dialog-head { padding: 12px 8px 8px 20px; }
+  .modal-title { padding-top: 10px; }
+  .dialog-body { padding: 2px 20px calc(20px + var(--safe-bottom)); }
+  .dialog-actions { bottom: calc(-20px - var(--safe-bottom)); margin: 16px -20px calc(-20px - var(--safe-bottom)); padding: 12px 20px calc(16px + var(--safe-bottom)); }
+  .dialog-actions .btn { min-height: 48px; padding-inline: 20px; }
+  .dialog-actions .btn:last-child { flex: 1; }
+  .review-table summary { min-height: 44px; }
+}
+@media (max-width: 640px) {
+  /* A comparison of permissions: each row becomes a label with its old and new value. */
+  .review-table thead { display: none; }
+  .review-table, .review-table tbody, .review-table tr, .review-table th, .review-table td { display: block; }
+  .review-table tr { padding: 10px 0; }
+  .review-table th, .review-table td { padding: 0; }
+  .review-table td[data-label='Current']::before { content: 'Now: '; color: var(--text-muted); }
+  .review-table td[data-label='Current'] ~ td[data-label='Proposed']::before { content: 'New: '; color: var(--text-muted); }
+}

@@ -2,6 +2,41 @@
 
 Fork-only entries that previously lived at the top of CHANGELOG.md. Upstream owns CHANGELOG.md; this file is ActVox-owned so upstream integrations never conflict with it.
 
+## [Unreleased] - 2026-12-30
+
+### Added
+- **Owner passkeys**: the owner can sign in to the dashboard with a passkey (Face ID, Touch ID, a security key), next to the owner token and the sign-in link. A passkey opens the same owner session: 24 hours, ended by "Sign out everywhere". The server verifies WebAuthn with `@simplewebauthn/server` 14.2.1. New files `src/commands/serve-http-passkeys.ts` and `serve-http-passkey-challenges.ts`.
+- **Connection state of each agent**: `GET /admin/api/agents` returns `connection` (`connected`, `never`, `signed_out`, `idle` or `revoked`) and `sign_in_ends_at`. A browser client follows its tokens. A machine client or an API key follows its last use: 30 days.
+
+### Fixed
+- **Browser clients were signed out every 30 days**: `render.yaml` starts the server with `--token-ttl 2592000` (30 days), and the refresh token also lived 30 days. Both ended in the same second. A client that renews only after its access token ended could never renew. A refresh token now lives at least 30 days and at least twice the access lifetime of its client, up to 180 days. With the production value it lives 60 days. Each renewal moves both ends forward. The access lifetime and the granted scopes do not change.
+- **A client with write folders could not read its own agent job**: `get_agent_job` has the scope `agent`, not `read`, so the folder rule refused it, although the same client could start the job with `submit_agent`. It is allowed now. The handler still answers only the client that owns the job.
+- **The dashboard on a phone and with a keyboard**: a phone in landscape has the phone layout and keeps out of the camera area. A tablet has controls of 44 px. Escape in an open list closes only the list. The focus stays in a dialog after a request and then goes back to the control that opened it. A question before a client is deleted comes into view. The log starts at its top after Next. Names, chosen values and the sign-in command are never cut. A write that still runs shows "Waiting", not an error.
+- **Limits of the owner sign-in count an IPv6 caller by its /56 network**, not by one address (`src/commands/serve-http-client-network.ts`).
+
+### Security
+- **The passkey row is a reserved config key** (`admin.passkeys.`): `gbrain config set` refuses it, also with `--force`, because a local shell is not proof of the owner. `gbrain config unset admin.passkeys.v1` still works.
+- **Each passkey is bound to the owner token** with an HMAC tag. A row that somebody writes with raw SQL opens nothing without the owner token. A new owner token ends every passkey.
+- **A change of the row runs in one transaction under a lock**, so two servers during a deploy, or `config unset` in another process, cannot bring back a removed passkey.
+- **Anonymous passkey requests have their own limits** (60 requests and 10 refused sign-ins per minute) and store nothing on the server. They cannot use up the limit of the owner token or of the sign-in link.
+
+### Operator notes
+- No schema migration and no new environment variable. Passkeys live in one row of the `config` table, `admin.passkeys.v1`. The row holds public keys and no secret.
+- Passkeys work only when `GBRAIN_PUBLIC_URL` is an `https` address with a host name. They belong to that host name: if the host name changes, then the owner must add new passkeys.
+- To add a passkey, sign in with the owner token or a sign-in link, and add it within 15 minutes. A brain holds at most 10 passkeys.
+- **If a device with a passkey is lost**: sign in another way, remove its passkey, then use "Sign out everywhere". Removal stops new sign-ins. It does not end a session that is already open on the device.
+- **To remove all passkeys at once**: run `gbrain config unset admin.passkeys.v1` on the brain host, then use "Sign out everywhere" or restart the web service. This command also repairs a row that the server cannot read. The server reads the row again for each request.
+- **If the owner token leaked**: set a new `GBRAIN_ADMIN_BOOTSTRAP_TOKEN` and restart the web service. This ends every session and every passkey, also one that a thief added. Then sign in with the new token and add the passkeys again. The old passkeys leave the row with the first new one.
+- Passkeys need a stable owner token. If `GBRAIN_ADMIN_BOOTSTRAP_TOKEN` is not set, then the server makes a new token at each start, and the passkeys end with each restart. Render sets it.
+- A person with raw SQL access to the database can still delete the row, or put back an old copy of it. An old copy can bring back a removed passkey while the owner token stays the same. After a lost device and a suspected database leak together, change the owner token.
+- **Check once after the deploy which address the limits count.** `GBRAIN_HTTP_TRUST_PROXY` is `1`, and the host name goes through Cloudflare and Render, so the server may see an edge address instead of the caller. Send `GET /admin/passkeys/status` from two different networks (for example Wi-Fi and a phone network) within one minute and read the `RateLimit-Remaining` header. If the second network continues the count of the first, then both share one limit: set the variable to the real number of proxies. Then repeat the request with a made-up `X-Forwarded-For` header. If the count starts again at the full limit, then the number is too high, because a caller can choose its own address.
+- The refresh fix applies to tokens issued after the deploy. A client whose two tokens already end together must sign in one more time, unless it renews before that moment.
+- The server writes an audit row (`access_admin` in the request log) for each added, renamed and removed passkey and for each passkey sign-in.
+
+### Integration tooling
+- `scripts/actvox/package-pins.json` also keeps the two fork-only dependencies, `@simplewebauthn/server` and `reflect-metadata`, when an upstream integration replaces `package.json`.
+- `test/actvox-passkeys-compiled.serial.test.ts` runs the passkey code in a compiled binary. The library fails to load there without `reflect-metadata` first, and plain Bun does not show it.
+
 ## [0.60.715.0] - 2026-11-14
 
 **ActVox integration of upstream garrytan/gbrain v0.60.715.0** (`a7cf37aa7116fed33a38d089b961d06739274258`). It contains the v0.60.428.0 integration (PR #35), which was never merged.

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, ApiError, mutationOutcomeUnknown } from '../api';
 import { Select } from './Select';
+import { FormError, ScrollHere } from './FormError';
 
 export interface Grant {
   clientId: string; clientName: string; profile: string | null; revision: number;
@@ -72,32 +73,32 @@ export function GrantFields({ draft, setDraft, sources, catalog, existing = fals
     </div>
     <div style={field}><label htmlFor="grant-source">Primary / write source</label><Select id="grant-source" value={draft.source} onChange={value => change('source', value)}
       options={[...(!available.has(draft.source) ? [{ value: draft.source, label: `${draft.source} · unavailable` }] : []), ...sources.map(source => ({ value: source.id, label: `${source.name} (${source.id})` }))]} /></div>
-    <fieldset style={{ border: 0, padding: 0, margin: '0 0 14px' }}><legend>Readable sources</legend>
+    <fieldset><legend>Read sources</legend>
       {[...sources, ...draft.reads.filter(id => !available.has(id)).map(id => ({ id, name: `${id} · unavailable` }))].map(source => <label className="checkbox-label" key={source.id}>
         <input type="checkbox" checked={draft.reads.includes(source.id)} onChange={e => change('reads', e.target.checked ? [...draft.reads, source.id] : draft.reads.filter(id => id !== source.id))} />{source.name}
       </label>)}
     </fieldset>
     <div style={field}><label htmlFor="grant-direct-prefixes">Direct write prefixes (one per line)</label><textarea id="grant-direct-prefixes" rows={2} value={draft.directPrefixes} onChange={e => change('directPrefixes', e.target.value)} placeholder="work-example/" />
       <p className="grant-help">Blank grants the whole primary source. Coding agent requires an explicit prefix.</p></div>
-    {delegates && <fieldset style={{ border: '1px solid var(--border)', padding: 12, marginBottom: 14 }}><legend>Delegated jobs</legend>
+    {delegates && <fieldset className="ruled"><legend>Delegated jobs</legend>
       <p className="grant-help">Choose every tool explicitly. Jobs stay in the primary source; existing jobs retain their original limits.</p>
-      <div className="checkbox-group" style={{ maxHeight: 180, overflowY: 'auto' }}>{[...new Set([...catalog.delegatedTools, ...draft.tools])].map(tool => <label className="checkbox-label" key={tool}>
+      <div className="checkbox-group">{[...new Set([...catalog.delegatedTools, ...draft.tools])].map(tool => <label className="checkbox-label" key={tool}>
         <input type="checkbox" checked={draft.tools.includes(tool)} onChange={e => change('tools', e.target.checked ? [...draft.tools, tool] : draft.tools.filter(name => name !== tool))} />{tool}{!catalog.delegatedTools.includes(tool) ? ' · unavailable' : ''}
       </label>)}</div>
       <label htmlFor="grant-namespace">Delegated write namespace</label><Select id="grant-namespace" value={draft.namespace} onChange={value => change('namespace', value as 'job' | 'prefixes')}
         options={[{ value: 'job', label: "Each job's own wiki/agents/ directory" }, { value: 'prefixes', label: 'Explicit prefixes' }]} />
       {draft.namespace === 'prefixes' && <textarea aria-label="Delegated prefixes" rows={2} value={draft.delegatedPrefixes} onChange={e => change('delegatedPrefixes', e.target.value)} placeholder="work-example/" />}
     </fieldset>}
-    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, ...field }}>
-      <div><label htmlFor="grant-concurrency">Concurrent jobs</label><input id="grant-concurrency" type="number" min={1} step={1} value={draft.concurrency} onChange={e => change('concurrency', e.target.value)} /></div>
+    <div className="field-pair">
+      <div><label htmlFor="grant-concurrency">Concurrent jobs</label><input id="grant-concurrency" type="number" inputMode="numeric" min={1} step={1} value={draft.concurrency} onChange={e => change('concurrency', e.target.value)} /></div>
       <div><label htmlFor="grant-budget">Daily delegated spend (USD)</label><input id="grant-budget" value={draft.budget} onChange={e => change('budget', e.target.value)} placeholder="unlimited" />
         <p className="grant-help">Use unlimited for no spending cap, or an amount such as 2.50.</p></div>
     </div>
-    <div style={field}><label htmlFor="grant-ttl">Future access token lifetime (seconds)</label><input id="grant-ttl" type="number" min={0} max={7776000} step={1} value={draft.ttl} onChange={e => change('ttl', e.target.value)} />
+    <div style={field}><label htmlFor="grant-ttl">Future access token lifetime (seconds)</label><input id="grant-ttl" type="number" inputMode="numeric" min={0} max={7776000} step={1} value={draft.ttl} onChange={e => change('ttl', e.target.value)} />
       <p className="grant-help">Renewable: 3600 (1 hour). Static bearer: 2592000 (30 days). 0 uses the server default. Existing tokens keep their expiry.</p></div>
-    <details style={field}><summary>Advanced permissions</summary>
-      <label htmlFor="grant-scopes">Scope override</label><input id="grant-scopes" value={draft.scopes} onChange={e => change('scopes', e.target.value)} placeholder="Use profile scopes" />
-      <p className="grant-help">Scopes allow eligible brain operations. Admin does not grant owner dashboard access or delegation.</p>
+    <details className="fold"><summary>Advanced permissions</summary>
+      <label htmlFor="grant-scopes">Permission override</label><input id="grant-scopes" value={draft.scopes} onChange={e => change('scopes', e.target.value)} placeholder="Use profile permissions" />
+      <p className="grant-help">Permissions allow eligible brain operations. Admin does not grant owner dashboard access or delegation.</p>
       <label htmlFor="grant-surface">Visible tool catalog</label><Select id="grant-surface" value={draft.surface} onChange={value => change('surface', value)}
         options={['verbs', 'starter', 'full', 'default'].map(value => ({ value, label: value }))} /><p className="grant-help">Full shows all eligible tools; it does not grant additional authority.</p>
       <label className="checkbox-label"><input type="checkbox" checked={draft.editOperations} onChange={e => change('editOperations', e.target.checked)} />Replace operation authority snapshot</label>
@@ -106,9 +107,9 @@ export function GrantFields({ draft, setDraft, sources, catalog, existing = fals
   </>;
 }
 
-const summaries: [string, keyof Grant][] = [['Profile', 'profile'], ['Scopes', 'scopes'], ['Write source', 'sourceId'], ['Readable sources', 'federatedRead'], ['Direct prefixes', 'boundSlugPrefixes'], ['Visible catalog', 'surface'], ['Operation authority', 'allowedOperations'], ['Delegated tools', 'boundTools'], ['Delegated source', 'boundSourceId'], ['Delegated brain', 'boundBrainId'], ['Delegated namespace', 'delegatedNamespace'], ['Delegated prefixes', 'delegatedSlugPrefixes'], ['Concurrent jobs', 'boundMaxConcurrent'], ['Daily USD cap', 'budgetUsdPerDay'], ['Future token TTL', 'tokenTtlSeconds']];
+const summaries: [string, keyof Grant][] = [['Profile', 'profile'], ['Permissions', 'scopes'], ['Write source', 'sourceId'], ['Read sources', 'federatedRead'], ['Direct prefixes', 'boundSlugPrefixes'], ['Visible catalog', 'surface'], ['Operation authority', 'allowedOperations'], ['Delegated tools', 'boundTools'], ['Delegated source', 'boundSourceId'], ['Delegated brain', 'boundBrainId'], ['Delegated namespace', 'delegatedNamespace'], ['Delegated prefixes', 'delegatedSlugPrefixes'], ['Concurrent jobs', 'boundMaxConcurrent'], ['Daily USD cap', 'budgetUsdPerDay'], ['Future token TTL', 'tokenTtlSeconds']];
 function display(value: unknown, key: keyof Grant): string {
-  if (value === null) return key === 'budgetUsdPerDay' ? 'Unlimited' : key === 'allowedOperations' ? 'Legacy scope-based catalog' : 'Unset';
+  if (value === null) return key === 'budgetUsdPerDay' ? 'Unlimited' : key === 'allowedOperations' ? 'All operations of the permissions' : 'Unset';
   return Array.isArray(value) ? value.join(', ') || '(none)' : String(value);
 }
 function PreviewValue({ grant, field }: { grant: Grant; field: keyof Grant }) {
@@ -117,9 +118,9 @@ function PreviewValue({ grant, field }: { grant: Grant; field: keyof Grant }) {
   return <>{display(value, field)}</>;
 }
 export function GrantPreview({ preview }: { preview: GrantPreviewResult }) {
-  return <div aria-live="polite" style={{ margin: '16px 0' }}><h3>Review permissions</h3>
-    <div style={{ overflowX: 'auto' }}><table><thead><tr><th>Permission</th>{preview.before && <th>Current</th>}<th>Proposed</th></tr></thead><tbody>
-      {summaries.filter(([, key]) => !preview.before || JSON.stringify(preview.before[key]) !== JSON.stringify(preview.after[key])).map(([label, key]) => <tr key={key}><th>{label}</th>{preview.before && <td style={{ overflowWrap: 'anywhere', maxWidth: 200 }}><PreviewValue grant={preview.before} field={key} /></td>}<td style={{ overflowWrap: 'anywhere', maxWidth: 280 }}><PreviewValue grant={preview.after} field={key} /></td></tr>)}
+  return <div aria-live="polite" style={{ margin: '16px 0' }}><ScrollHere /><h3>Review permissions</h3>
+    <div><table className="review-table"><thead><tr><th>Permission</th>{preview.before && <th>Current</th>}<th>Proposed</th></tr></thead><tbody>
+      {summaries.filter(([, key]) => !preview.before || JSON.stringify(preview.before[key]) !== JSON.stringify(preview.after[key])).map(([label, key]) => <tr key={key}><th>{label}</th>{preview.before && <td data-label="Current"><PreviewValue grant={preview.before} field={key} /></td>}<td data-label="Proposed"><PreviewValue grant={preview.after} field={key} /></td></tr>)}
     </tbody></table></div><p className="grant-help">{preview.tokenImplications}</p>
   </div>;
 }
@@ -155,11 +156,11 @@ export function ClientGrantEditor({ clientId, sources, sourcesReady = true, onRe
     {grant && <p className="grant-help">Revision {grant.revision}. Review source access, direct tools, and delegated work independently.</p>}
     {grant && <ClientSpend clientId={clientId} revision={grant.revision} />}
     {!!grant?.repairReasons.length && <p role="status" style={{ color: 'var(--warning)' }}>Delegation needs repair: {grant.repairReasons.join(', ')}. Review and explicitly grant the missing bindings below.</p>}
-    {!sourcesReady && <p role="alert">Current sources are unavailable. Retry sources before editing permissions.</p>}
+    {!sourcesReady && <p role="alert">Current sources are unavailable. Load the sources again before you edit permissions.</p>}
     <fieldset disabled={busy || !sourcesReady || requiresReload} style={{ border: 0, padding: 0 }}>
       {draft && catalog && <GrantFields draft={draft} catalog={catalog} sources={sources} existing setDraft={next => { setDraft(next); setPreview(undefined); setSaved(false); }} />}
     </fieldset>
-    {error && <p role="alert" style={{ color: 'var(--error)' }}>{error} <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => void reload(true).catch(e => setError(e.message))}>Reload current grant</button></p>}
+    {error && <FormError>{error} <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => void reload(true).catch(e => setError(e.message))}>Reload current grant</button></FormError>}
     {preview && <GrantPreview preview={preview} />}
     {saved && <p role="status">Permissions saved. Credentials are unchanged.</p>}
     <button type="button" className="btn btn-primary" disabled={busy || !draft || !catalog || !sourcesReady || requiresReload} onClick={() => void submit()}>{busy ? 'Checking…' : preview ? 'Apply reviewed changes' : 'Preview changes'}</button>
@@ -179,7 +180,7 @@ function ClientSpend({ clientId, revision }: { clientId: string; revision: numbe
   }, [clientId, revision]);
   if (error) return <p role="status">Delegated spend is unavailable. Reload to check before starting more work.</p>;
   if (!spend) return null;
-  return <div style={{ border: '1px solid var(--border)', padding: 12, marginBottom: 14 }}>
+  return <div className="ruled">
     <strong>Delegated work</strong>
     <p>{spend.inflight_count} unfinished jobs · Daily cap: {spend.cap_usd_per_day === null ? 'Unlimited' : `$${spend.cap_usd_per_day.toFixed(2)}`}</p>
     <p className="grant-help">Recorded today: ${(spend.spent_cents_today / 100).toFixed(2)}. Known outstanding reservations: ${(spend.pending_cents / 100).toFixed(2)}, including overdue calls from earlier days.</p>

@@ -1,6 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { api } from '../api';
 import { Select } from '../components/Select';
+import { RequestDetails, RequestList, type RequestRow } from '../components/RequestList';
+import { formatDate } from '../lib/format';
 
 interface LogEntry {
   id: number;
@@ -20,24 +22,30 @@ export function RequestLogPage() {
   });
   const [page, setPage] = useState(1);
   const [agentFilter, setAgentFilter] = useState('all');
-  const [expandedRow, setExpandedRow] = useState<number | null>(null);
+  const [resultFilter, setResultFilter] = useState('all');
+  const list = useRef<HTMLDivElement>(null); const turned = useRef(false);
+  const [detail, setDetail] = useState<RequestRow | null>(null);
+  const [loaded, setLoaded] = useState(false); const [error, setError] = useState('');
+  // Every agent seen so far: a filtered page has only one, and the list must still offer the others.
+  const [agentNames, setAgentNames] = useState<Record<string, string>>({});
 
-  useEffect(() => { loadPage(page); }, [page, agentFilter]);
+  useEffect(() => { loadPage(page); }, [page, agentFilter, resultFilter]);
+
+  // Next and Previous stand at the end of the list, and the new page starts at its top.
+  useEffect(() => {
+    if (!turned.current) return;
+    turned.current = false;
+    window.scrollTo(0, 0); list.current?.focus({ preventScroll: true });
+  }, [data]);
+  const turn = (by: number) => { turned.current = true; setPage(p => p + by); };
 
   const loadPage = (p: number) => {
-    const qs = agentFilter !== 'all' ? `&agent=${encodeURIComponent(agentFilter)}` : '';
-    api.requests(p, qs).then(setData).catch(() => {});
+    const qs = (agentFilter !== 'all' ? `&agent=${encodeURIComponent(agentFilter)}` : '') + (resultFilter !== 'all' ? `&status=${resultFilter}` : '');
+    api.requests(p, qs).then((next: typeof data) => {
+      setData(next); setLoaded(true); setError('');
+      setAgentNames(known => ({ ...known, ...Object.fromEntries(next.rows.filter(r => r.token_name).map(r => [r.token_name, r.agent_name || r.token_name])) }));
+    }).catch(cause => setError(cause instanceof Error ? cause.message : 'The request log is unavailable.'));
   };
-
-  const timeAgo = (ts: string) => {
-    const diff = Date.now() - new Date(ts).getTime();
-    if (diff < 60000) return `${Math.floor(diff / 1000)}s ago`;
-    if (diff < 3600000) return `${Math.floor(diff / 60000)} min ago`;
-    if (diff < 86400000) return `${Math.floor(diff / 3600000)}h ago`;
-    return new Date(ts).toLocaleDateString();
-  };
-
-
 
   const formatParams = (params: Record<string, unknown> | null) => {
     if (!params) return null;
@@ -51,101 +59,36 @@ export function RequestLogPage() {
     return parts.join(' ');
   };
 
-  // Collect unique agents for filter (use name for display, token_name for value)
-  const agentMap = new Map<string, string>();
-  data.rows.forEach(r => { if (r.token_name) agentMap.set(r.token_name, r.agent_name || r.token_name); });
-
+  const filtered = agentFilter !== 'all' || resultFilter !== 'all';
   return (
     <>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 24 }}>
-        <h1 className="page-title" style={{ marginBottom: 0 }}>Request Log</h1>
+      <header className="page-head"><h1 className="page-title">Request log</h1></header>
+      <div className="list-tools list-tools-pair">
         <Select className="gb-select-inline" ariaLabel="Filter by agent" value={agentFilter} onChange={value => { setAgentFilter(value); setPage(1); }}
-          options={[{ value: 'all', label: 'All agents' }, ...[...agentMap.entries()].map(([id, name]) => ({ value: id, label: name }))]} />
+          options={[{ value: 'all', label: 'All agents' }, ...Object.entries(agentNames).map(([id, name]) => ({ value: id, label: name }))]} />
+        <Select className="gb-select-inline" ariaLabel="Filter by result" value={resultFilter} onChange={value => { setResultFilter(value); setPage(1); }}
+          options={[{ value: 'all', label: 'All results' }, { value: 'success', label: 'Success' }, { value: 'success_with_warnings', label: 'Success with warnings' }, { value: 'accepted_pending', label: 'Waiting' }, { value: 'denied_after_list', label: 'Denied' }, { value: 'error', label: 'Error' }]} />
       </div>
-
-      {data.rows.length === 0 ? (
-        <div style={{ textAlign: 'center', padding: 48, color: 'var(--text-muted)' }}>
-          No requests yet.
-        </div>
-      ) : (
-        <>
-          <table>
-            <thead>
-              <tr>
-                <th>Time</th>
-                <th>Agent</th>
-                <th>Operation</th>
-                <th>Params</th>
-                <th>Latency</th>
-                <th>Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              {data.rows.map(r => (
-                <React.Fragment key={r.id}>
-                  <tr onClick={() => setExpandedRow(expandedRow === r.id ? null : r.id)}
-                      style={{ cursor: 'pointer' }}>
-                    <td style={{ color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>{timeAgo(r.created_at)}</td>
-                    <td>
-                      <a style={{ color: 'var(--text-link, #88aaff)', cursor: 'pointer', textDecoration: 'none', fontWeight: 500 }}
-                         onClick={(e) => { e.stopPropagation(); setAgentFilter(r.token_name); setPage(1); }}>
-                        {r.agent_name || r.token_name}
-                      </a>
-                    </td>
-                    <td className="mono">{r.operation}</td>
-                    <td style={{ color: 'var(--text-secondary)', fontSize: 12, maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {formatParams(r.params)}
-                    </td>
-                    <td className="mono">{r.latency_ms}ms</td>
-                    <td><span className={`badge badge-${r.status}`}>{r.status}</span></td>
-                  </tr>
-                  {expandedRow === r.id && (
-                    <tr>
-                      <td colSpan={6} style={{ background: 'var(--bg-secondary, #0f0f1a)', padding: 16 }}>
-                        <div style={{ display: 'grid', gridTemplateColumns: '100px 1fr', gap: '6px 12px', fontSize: 13 }}>
-                          <span style={{ color: 'var(--text-muted)' }}>Time</span>
-                          <span>{new Date(r.created_at).toLocaleString()}</span>
-                          <span style={{ color: 'var(--text-muted)' }}>Agent</span>
-                          <span className="mono">{r.token_name}</span>
-                          <span style={{ color: 'var(--text-muted)' }}>Operation</span>
-                          <span className="mono">{r.operation}</span>
-                          <span style={{ color: 'var(--text-muted)' }}>Latency</span>
-                          <span>{r.latency_ms}ms</span>
-                          {r.params && (
-                            <>
-                              <span style={{ color: 'var(--text-muted)' }}>Params</span>
-                              <pre className="mono" style={{ margin: 0, whiteSpace: 'pre-wrap', fontSize: 12 }}>
-                                {JSON.stringify(r.params, null, 2)}
-                              </pre>
-                            </>
-                          )}
-                          {r.error_message && (
-                            <>
-                              <span style={{ color: 'var(--error, #ff6b6b)' }}>Error</span>
-                              <span style={{ color: 'var(--error, #ff6b6b)' }}>{r.error_message}</span>
-                            </>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  )}
-                </React.Fragment>
-              ))}
-            </tbody>
-          </table>
-
-          <div className="pagination">
-            <span>
-              Page {data.page} of {data.pages} ({data.total} total{data.retention_days ? `, details kept for ${data.retention_days} days` : ''})
-              {data.pruned_before ? ` · older requests were pruned before ${new Date(data.pruned_before).toLocaleDateString()}` : ''}
-            </span>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <button disabled={data.page <= 1} onClick={() => setPage(p => p - 1)}>Previous</button>
-              <button disabled={data.page >= data.pages} onClick={() => setPage(p => p + 1)}>Next</button>
-            </div>
+      {error && <p role="alert" className="error-text">Could not load the request log. {error} <button type="button" className="btn btn-secondary" onClick={() => loadPage(page)}>Try again</button></p>}
+      {!loaded && !error && <p role="status" className="muted">Loading requests…</p>}
+      {loaded && data.rows.length === 0 && <p className="empty">{filtered ? 'No request matches these filters.' : 'No requests yet.'}</p>}
+      {data.rows.length > 0 && <>
+        <div ref={list} tabIndex={-1} role="group" aria-label={`Requests, page ${data.page}`}><RequestList label="Requests" onOpen={setDetail} rows={data.rows.map(r => ({
+          key: r.id, agent: r.agent_name || r.token_name, agentId: r.token_name, operation: r.operation, latency_ms: r.latency_ms,
+          status: r.status, time: r.created_at, summary: formatParams(r.params), params: r.params, error: r.error_message,
+        }))} /></div>
+        <div className="pagination">
+          <span>
+            Page {data.page} of {data.pages}, {data.total} requests{data.retention_days ? `, kept for ${data.retention_days} days` : ''}
+            {data.pruned_before ? `. Older requests were removed before ${formatDate(data.pruned_before)}` : ''}
+          </span>
+          <div className="button-row">
+            <button type="button" className="btn btn-secondary" disabled={data.page <= 1} onClick={() => turn(-1)}>Previous</button>
+            <button type="button" className="btn btn-secondary" disabled={data.page >= data.pages} onClick={() => turn(1)}>Next</button>
           </div>
-        </>
-      )}
+        </div>
+      </>}
+      {detail && <RequestDetails row={detail} onClose={() => setDetail(null)} />}
     </>
   );
 }
