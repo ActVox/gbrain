@@ -380,8 +380,8 @@
         {
           "handlers": [
             "rateLimit#4",
-            "rateLimit",
             "passkeyBody",
+            "rateLimit",
             "<anonymous>"
           ],
           "method": "post",
@@ -1374,8 +1374,8 @@
         {
           "handlers": [
             "rateLimit#4",
-            "rateLimit",
             "passkeyBody",
+            "rateLimit",
             "<anonymous>"
           ],
           "method": "post",
